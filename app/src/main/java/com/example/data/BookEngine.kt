@@ -9,12 +9,13 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
-import android.text.Html
 import android.util.Log
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -43,19 +44,36 @@ object BookEngine {
     private const val TAG = "BookEngine"
     private const val COVER_DIR = "covers"
     private const val PDF_CACHE_DIR = "pdf_cache"
-    private const val MAX_EPUB_TEXT_BYTES = 28L * 1024L * 1024L
-    private const val MAX_COVER_BYTES = 6 * 1024 * 1024
-    private const val MAX_COVER_DIM_PX = 420
+    private const val MAX_EPUB_TEXT_BYTES = 24L * 1024L * 1024L
+    private const val MAX_COVER_BYTES = 4 * 1024 * 1024
+    private const val MAX_FALLBACK_COVER_BYTES = 1536 * 1024
+    private const val MAX_COVER_DIM_PX = 380
     private val COVER_KEYS = listOf("midnight", "emerald", "terracotta", "burgundy", "plum", "graphite")
     private val SUPPORTED_TEXT_EXTS = setOf("txt", "md", "html", "htm", "fb2")
     private val IMAGE_EXTS = setOf(".jpg", ".jpeg", ".png", ".webp")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val INLINE_SPACE_REGEX = Regex("[ \t\u00A0]+")
+
+    private val xmlFactoryNsAware: XmlPullParserFactory by lazy {
+        XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+    }
+    private val xmlFactoryPlain: XmlPullParserFactory by lazy {
+        XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
+    }
 
     // In-memory LRU caches for instant reopening & buttery smooth scrolling
     private val parsedContentCache = LruCache<String, ParsedBookContent>(6)
-    private val pdfBitmapCache = object : LruCache<String, Bitmap>(28 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    private val pdfBitmapCache = run {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 4L).toInt().coerceIn(28 * 1024, 96 * 1024)
+        object : LruCache<String, Bitmap>(maxKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+        }
     }
     private val missingCoverSet = ConcurrentHashMap.newKeySet<String>()
+    private val coverPathCache = ConcurrentHashMap<String, File>()
+    private val coverSemaphore = Semaphore(2)
+    @Volatile
+    private var isOpeningBook: Boolean = false
 
     // Single mutex-guarded PdfRenderer session to eliminate reopening/recopying PDFs on every page
     private val pdfCacheLock = Any()
@@ -76,8 +94,11 @@ object BookEngine {
     }
 
     fun coverFileIfExists(context: Context, book: BookRecord): File? {
-        val file = coverFileForBook(context, book) ?: return null
-        return if (file.exists() && file.length() > 100L) file else null
+        if (book.localUri.isBlank() && book.fileName.isBlank()) return null
+        val key = stableCacheKey(book.fileName.ifBlank { book.localUri })
+        coverPathCache[key]?.let { return it }
+        if (missingCoverSet.contains("$key.jpg")) return null
+        return null
     }
 
     private fun stableCacheKey(raw: String): String {
@@ -179,7 +200,7 @@ object BookEngine {
         name.substringBeforeLast('.')
             .replace('_', ' ')
             .replace('-', ' ')
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
             .ifBlank { name }
 
@@ -236,22 +257,35 @@ object BookEngine {
      */
     suspend fun ensureCoverImage(context: Context, book: BookRecord): File? = withContext(Dispatchers.IO) {
         if (book.localUri.isBlank()) return@withContext null
-        val target = coverFileForBook(context, book) ?: return@withContext null
-        if (target.exists() && target.length() > 100L) return@withContext target
+        val rawKey = stableCacheKey(book.fileName.ifBlank { book.localUri })
+        coverPathCache[rawKey]?.let { return@withContext it }
+        val target = File(File(context.filesDir, COVER_DIR), "$rawKey.jpg")
+        if (target.exists() && target.length() > 100L) {
+            coverPathCache[rawKey] = target
+            return@withContext target
+        }
         val cacheKey = target.name
         if (missingCoverSet.contains(cacheKey)) return@withContext null
+        // Never fight book-opening SAF I/O for bandwidth
+        if (isOpeningBook) return@withContext null
 
-        val uri = try { Uri.parse(book.localUri) } catch (_: Exception) { return@withContext null }
-        val ext = book.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val saved = when {
-            book.isPdfFile -> extractPdfCover(context, uri, book.fileSizeBytes, target)
-            ext == "epub" || (ext.isBlank() && book.parsedFormat == BookFormat.EPUB) -> extractEpubCover(context, uri, target)
-            else -> null
+        coverSemaphore.withPermit {
+            coverPathCache[rawKey]?.let { return@withPermit it }
+            if (isOpeningBook) return@withPermit null
+            val uri = try { Uri.parse(book.localUri) } catch (_: Exception) { return@withPermit null }
+            val ext = book.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val saved = when {
+                book.isPdfFile -> extractPdfCover(context, uri, book.fileSizeBytes, target)
+                ext == "epub" || (ext.isBlank() && book.parsedFormat == BookFormat.EPUB) -> extractEpubCover(context, uri, target)
+                else -> null
+            }
+            if (saved != null) {
+                coverPathCache[rawKey] = saved
+            } else {
+                missingCoverSet.add(cacheKey)
+            }
+            saved
         }
-        if (saved == null) {
-            missingCoverSet.add(cacheKey)
-        }
-        saved
     }
 
     suspend fun ensureCoverForDiscovered(context: Context, item: DiscoveredLocalBook): File? = withContext(Dispatchers.IO) {
@@ -263,11 +297,33 @@ object BookEngine {
             fileSizeBytes = item.sizeBytes
         )
         // Re-attempt extraction when user explicitly re-scans or re-imports a file
-        coverFileForBook(context, dummy)?.name?.let { missingCoverSet.remove(it) }
+        val key = stableCacheKey(dummy.fileName.ifBlank { dummy.localUri })
+        missingCoverSet.remove("$key.jpg")
         ensureCoverImage(context, dummy)
     }
 
     private fun extractPdfCover(context: Context, uri: Uri, expectedSize: Long, target: File): File? {
+        // Try zero-copy openFileDescriptor first so cover scanning never copies huge PDFs
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) return null
+                    renderer.openPage(0).use { page ->
+                        val ratio = MAX_COVER_DIM_PX.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                        val w = MAX_COVER_DIM_PX
+                        val h = (page.height * ratio).toInt().coerceIn(220, 680)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        saveBitmapToJpeg(bmp, target)
+                        bmp.recycle()
+                        return target
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to cached-file attempt for non-seekable providers
+        }
         return try {
             val cachedPdf = ensurePdfCached(context, uri, expectedSize) ?: return null
             ParcelFileDescriptor.open(cachedPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -276,7 +332,7 @@ object BookEngine {
                     renderer.openPage(0).use { page ->
                         val ratio = MAX_COVER_DIM_PX.toFloat() / page.width.coerceAtLeast(1).toFloat()
                         val w = MAX_COVER_DIM_PX
-                        val h = (page.height * ratio).toInt().coerceIn(220, 720)
+                        val h = (page.height * ratio).toInt().coerceIn(220, 680)
                         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -322,8 +378,8 @@ object BookEngine {
                                 if (isLikelyCover && coverCandidateBytes == null) {
                                     val bytes = readEntryBounded(zis, MAX_COVER_BYTES)
                                     if (bytes.size > 1024) coverCandidateBytes = bytes
-                                } else if (imageFallbackEntries.size < 10) {
-                                    val bytes = readEntryBounded(zis, MAX_COVER_BYTES)
+                                } else if (coverCandidateBytes == null && imageFallbackEntries.size < 3) {
+                                    val bytes = readEntryBounded(zis, MAX_FALLBACK_COVER_BYTES)
                                     if (bytes.size > 1024) imageFallbackEntries[normalizePath(name).lowercase(Locale.ROOT)] = bytes
                                 }
                             }
@@ -451,13 +507,18 @@ object BookEngine {
             }
 
             val ext = book.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-            val result = when {
-                book.isPdfFile -> loadPdfMetadata(context, uri, book)
-                ext == "txt" || ext == "md" -> parsePlainText(context, uri, book.title, book.author, ext)
-                ext == "html" || ext == "htm" -> parseSingleHtml(context, uri, book.title, book.author)
-                ext == "fb2" -> parseFb2(context, uri, book.title, book.author)
-                ext == "epub" || book.parsedFormat == BookFormat.EPUB -> parseEpub(context, uri, book)
-                else -> parseEpub(context, uri, book)
+            isOpeningBook = true
+            val result = try {
+                when {
+                    book.isPdfFile -> loadPdfMetadata(context, uri, book)
+                    ext == "txt" || ext == "md" -> parsePlainText(context, uri, book.title, book.author, ext)
+                    ext == "html" || ext == "htm" -> parseSingleHtml(context, uri, book.title, book.author)
+                    ext == "fb2" -> parseFb2(context, uri, book.title, book.author)
+                    ext == "epub" || book.parsedFormat == BookFormat.EPUB -> parseEpub(context, uri, book)
+                    else -> parseEpub(context, uri, book)
+                }
+            } finally {
+                isOpeningBook = false
             }
 
             if (!result.isError) {
@@ -468,24 +529,14 @@ object BookEngine {
 
     private suspend fun loadPdfMetadata(context: Context, uri: Uri, book: BookRecord): ParsedBookContent {
         return try {
-            val cached = ensurePdfCached(context, uri, book.fileSizeBytes)
-                ?: return ParsedBookContent(
-                    title = book.title,
-                    author = book.author,
-                    chapters = emptyList(),
-                    isPdf = true,
-                    isError = true,
-                    errorMessage = "Gagal membaca berkas PDF. Pastikan file masih ada di perangkat dan izin folder belum dicabut."
-                )
-
             val ratios = pdfMutex.withLock {
-                ensureRendererOpenLocked(uri.toString(), cached)
+                ensureRendererOpenLocked(context, uri, uri.toString(), book.fileSizeBytes)
                 val renderer = activePdfRenderer ?: throw IllegalStateException("PdfRenderer tidak dapat dibuka.")
                 val count = renderer.pageCount
                 if (count <= 0) throw IllegalStateException("Berkas PDF tidak memiliki halaman.")
                 val sampleList = MutableList(count) { 1.414f }
-                // Measure first 12 pages accurately for instant zero-jump layout; remainder uses page 0 ratio
-                val measureLimit = minOf(count, 12)
+                // Measure first 6 pages accurately for instant zero-jump layout; remainder uses page 0 ratio
+                val measureLimit = minOf(count, 6)
                 var defaultRatio = 1.414f
                 for (i in 0 until measureLimit) {
                     renderer.openPage(i).use { page ->
@@ -516,7 +567,7 @@ object BookEngine {
                 chapters = emptyList(),
                 isPdf = true,
                 isError = true,
-                errorMessage = "Tidak dapat membuka PDF: ${e.localizedMessage ?: "berkas rusak atau terproteksi sandi"}."
+                errorMessage = "Tidak dapat membuka PDF: ${e.localizedMessage ?: "berkas rusak, terproteksi sandi, atau izin folder dicabut"}."
             )
         }
     }
@@ -551,10 +602,30 @@ object BookEngine {
         }
     }
 
-    private fun ensureRendererOpenLocked(uriKey: String, file: File) {
+    private fun ensureRendererOpenLocked(context: Context, uri: Uri, uriKey: String, expectedSize: Long) {
         if (activePdfKey == uriKey && activePdfRenderer != null) return
         closeRendererLocked()
-        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+
+        // Zero-copy path: open ParcelFileDescriptor directly from ContentResolver (instant even for 200 MB PDFs!)
+        var directPfd: ParcelFileDescriptor? = null
+        try {
+            directPfd = context.contentResolver.openFileDescriptor(uri, "r")
+            if (directPfd != null) {
+                val renderer = PdfRenderer(directPfd)
+                activePdfKey = uriKey
+                activePdfPfd = directPfd
+                activePdfRenderer = renderer
+                return
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Direct PDF fd not seekable, falling back to cache copy: ${e.message}")
+            try { directPfd?.close() } catch (_: Exception) {}
+        }
+
+        // Fallback path for non-seekable providers: copy once into cacheDir
+        val cached = ensurePdfCached(context, uri, expectedSize)
+            ?: throw IllegalStateException("Gagal membaca berkas PDF. Pastikan file masih ada di perangkat dan izin folder belum dicabut.")
+        val pfd = ParcelFileDescriptor.open(cached, ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = PdfRenderer(pfd)
         activePdfKey = uriKey
         activePdfPfd = pfd
@@ -585,26 +656,26 @@ object BookEngine {
         uri: Uri,
         expectedSize: Long,
         pageIndex: Int,
-        targetWidthPx: Int = 1120
+        targetWidthPx: Int = 1040
     ): Bitmap? = withContext(Dispatchers.IO) {
         val uriKey = uri.toString()
         val bmpKey = "$uriKey#$pageIndex"
         pdfBitmapCache.get(bmpKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
 
-        val cached = ensurePdfCached(context, uri, expectedSize) ?: return@withContext null
         try {
             pdfMutex.withLock {
                 pdfBitmapCache.get(bmpKey)?.takeIf { !it.isRecycled }?.let { return@withLock it }
-                ensureRendererOpenLocked(uriKey, cached)
+                ensureRendererOpenLocked(context, uri, uriKey, expectedSize)
                 val renderer = activePdfRenderer ?: return@withLock null
                 val safeIndex = pageIndex.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))
                 renderer.openPage(safeIndex).use { page ->
-                    val width = targetWidthPx.coerceIn(600, 1440)
+                    val width = targetWidthPx.coerceIn(600, 1280)
                     val ratio = width.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val height = (page.height * ratio).toInt().coerceIn(480, 2600)
+                    val height = (page.height * ratio).toInt().coerceIn(480, 2200)
                     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap.prepareToDraw()
                     pdfBitmapCache.put(bmpKey, bitmap)
                     bitmap
                 }
@@ -617,7 +688,7 @@ object BookEngine {
 
     private fun openZipStream(context: Context, uri: Uri): ZipInputStream? {
         val raw = context.contentResolver.openInputStream(uri) ?: return null
-        return ZipInputStream(BufferedInputStream(raw, 32 * 1024))
+        return ZipInputStream(BufferedInputStream(raw, 64 * 1024))
     }
 
     private fun readEntryBounded(zis: ZipInputStream, maxBytes: Int): ByteArray {
@@ -639,8 +710,9 @@ object BookEngine {
         book: BookRecord
     ): ParsedBookContent {
         return try {
-            val entries = HashMap<String, ByteArray>(64)
-            var coverBytes: ByteArray? = null
+            // Single normalized map avoids duplicating every chapter ByteArray in RAM
+            val normalizedMap = HashMap<String, ByteArray>(64)
+            var fallbackOpfKey: String? = null
             var totalBytes = 0L
 
             openZipStream(context, uri)?.use { zis ->
@@ -649,17 +721,15 @@ object BookEngine {
                     if (!entry.isDirectory) {
                         val name = entry.name.replace('\\', '/').trimStart('/')
                         val lower = name.lowercase(Locale.ROOT)
-                        when {
-                            lower.endsWith(".xml") || lower.endsWith(".opf") ||
-                                lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm") -> {
-                                val data = readEntryBounded(zis, 4 * 1024 * 1024)
-                                totalBytes += data.size
-                                entries[name] = data
-                            }
-                            coverBytes == null && IMAGE_EXTS.any { lower.endsWith(it) } &&
-                                (lower.contains("cover") || lower.contains("front")) -> {
-                                val data = readEntryBounded(zis, MAX_COVER_BYTES)
-                                if (data.size > 1024) coverBytes = data
+                        if (lower.endsWith(".xml") || lower.endsWith(".opf") ||
+                            lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
+                        ) {
+                            val data = readEntryBounded(zis, 4 * 1024 * 1024)
+                            totalBytes += data.size
+                            val normKey = normalizePath(name).lowercase(Locale.ROOT)
+                            normalizedMap[normKey] = data
+                            if (fallbackOpfKey == null && normKey.endsWith(".opf")) {
+                                fallbackOpfKey = normKey
                             }
                         }
                     }
@@ -674,18 +744,7 @@ object BookEngine {
                 errorMessage = "Tidak dapat membuka berkas ePub. Pastikan file masih ada dan izin akses belum dicabut."
             )
 
-            // Save opportunistic cover while reading EPUB
-            coverBytes?.let { bytes ->
-                val target = coverFileForBook(context, book)
-                if (target != null && !target.exists()) {
-                    decodeSampledBitmap(bytes, MAX_COVER_DIM_PX, (MAX_COVER_DIM_PX * 1.6f).toInt())?.let { bmp ->
-                        saveBitmapToJpeg(bmp, target)
-                        bmp.recycle()
-                    }
-                }
-            }
-
-            if (entries.isEmpty()) {
+            if (normalizedMap.isEmpty()) {
                 return ParsedBookContent(
                     title = book.title,
                     author = book.author,
@@ -695,16 +754,11 @@ object BookEngine {
                 )
             }
 
-            val normalizedMap = HashMap<String, ByteArray>(entries.size)
-            entries.forEach { (k, v) ->
-                normalizedMap[normalizePath(k).lowercase(Locale.ROOT)] = v
-            }
-
             val containerBytes = normalizedMap["meta-inf/container.xml"]
             val opfPath = if (containerBytes != null) {
                 extractOpfPath(containerBytes)
             } else {
-                entries.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+                fallbackOpfKey
             }
 
             var parsedTitle = book.title
@@ -734,9 +788,9 @@ object BookEngine {
             }
 
             if (chapters.isEmpty()) {
-                entries.entries
+                normalizedMap.entries
                     .filter {
-                        val l = it.key.lowercase(Locale.ROOT)
+                        val l = it.key
                         (l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm")) &&
                             !l.contains("nav.xhtml") && !l.contains("toc.xhtml")
                     }
@@ -919,8 +973,8 @@ object BookEngine {
             val textBuf = StringBuilder()
 
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
-                parser.setInput(BufferedInputStream(stream, 16 * 1024), null)
+                val parser = xmlFactoryPlain.newPullParser()
+                parser.setInput(BufferedInputStream(stream, 32 * 1024), null)
                 var event = parser.eventType
                 while (event != XmlPullParser.END_DOCUMENT) {
                     when (event) {
@@ -946,12 +1000,12 @@ object BookEngine {
                             }
                             "title" -> if (inSectionTitle) {
                                 inSectionTitle = false
-                                val t = textBuf.toString().replace(Regex("\\s+"), " ").trim()
+                                val t = textBuf.toString().replace(WHITESPACE_REGEX, " ").trim()
                                 if (t.isNotEmpty()) currentTitle = t
                             }
                             "p" -> if (inParagraph) {
                                 inParagraph = false
-                                val p = textBuf.toString().replace(Regex("\\s+"), " ").trim()
+                                val p = textBuf.toString().replace(WHITESPACE_REGEX, " ").trim()
                                 if (p.isNotEmpty()) currentParas.add(p)
                             }
                             "body" -> {
@@ -997,7 +1051,7 @@ object BookEngine {
 
     private fun extractOpfPath(containerBytes: ByteArray): String? {
         return try {
-            val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }.newPullParser()
+            val parser = xmlFactoryNsAware.newPullParser()
             parser.setInput(ByteArrayInputStream(containerBytes), "UTF-8")
             var event = parser.eventType
             while (event != XmlPullParser.END_DOCUMENT) {
@@ -1022,7 +1076,7 @@ object BookEngine {
         val manifestMedia = mutableMapOf<String, String>()
         val spineIds = mutableListOf<String>()
         try {
-            val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }.newPullParser()
+            val parser = xmlFactoryNsAware.newPullParser()
             parser.setInput(ByteArrayInputStream(opfBytes), "UTF-8")
             var event = parser.eventType
             var currentTag = ""
@@ -1097,9 +1151,9 @@ object BookEngine {
             val openEnd = withoutBlocks.indexOf('>', h1Start)
             val closeStart = if (openEnd > 0) withoutBlocks.indexOf("</h", openEnd, ignoreCase = true) else -1
             if (openEnd > 0 && closeStart > openEnd && closeStart - openEnd < 260) {
-                Html.fromHtml(withoutBlocks.substring(openEnd + 1, closeStart), Html.FROM_HTML_MODE_COMPACT)
-                    .toString()
+                decodeHtmlEntitiesFast(stripAllTagsFast(withoutBlocks.substring(openEnd + 1, closeStart)))
                     .replace('\n', ' ')
+                    .replace(WHITESPACE_REGEX, " ")
                     .trim()
                     .takeIf { it.isNotBlank() && it.length < 140 }
                     ?: "Bagian ${index + 1}"
@@ -1122,8 +1176,10 @@ object BookEngine {
         val decoded = decodeHtmlEntitiesFast(stripped)
         val paragraphs = decoded
             .split("\n")
-            .map { it.replace(Regex("[ \t\u00A0]+"), " ").trim() }
-            .filter { it.length >= 2 }
+            .mapNotNull { rawLine ->
+                val cleaned = rawLine.replace(INLINE_SPACE_REGEX, " ").trim()
+                if (cleaned.length >= 2) cleaned else null
+            }
 
         return BookChapter(index = index, title = chapterTitle, paragraphs = paragraphs)
     }

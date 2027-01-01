@@ -28,8 +28,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 private const val TAG = "AiAnnotationRepo"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_TIMEOUT_MS = 12_000L
+private const val FALLBACK_TIMEOUT_MS = 18_000L
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
@@ -73,37 +73,42 @@ class AiAnnotationRepository(
 
     private val systemPrompt = content { text(systemPromptText) }
 
-    private fun buildConfig(level: ThinkingLevel) = generationConfig {
+    @Volatile
+    private var preferredRestModel: String? = null
+
+    private fun buildConfig(level: ThinkingLevel, maxTokens: Int) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = annotationSchema
-        maxOutputTokens = 4096
+        maxOutputTokens = maxTokens
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
     }
 
+    // Fast interactive primary model (minimal thinking = ~1-2s latency)
     private val primaryModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = buildConfig(ThinkingLevel.LOW),
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = buildConfig(ThinkingLevel.MINIMAL, maxTokens = 1024),
             systemInstruction = systemPrompt
         )
     }
 
     private val fallbackModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL),
+            modelName = "gemini-4-hydrogen",
+            generationConfig = buildConfig(ThinkingLevel.LOW, maxTokens = 2048),
             systemInstruction = systemPrompt
         )
     }
 
     private val summaryPrimaryModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
+            modelName = "gemini-3.5-flash-lite",
             generationConfig = generationConfig {
+                maxOutputTokens = 768
                 thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.LOW
+                    thinkingLevel = ThinkingLevel.MINIMAL
                 }
             },
             systemInstruction = systemPrompt
@@ -112,10 +117,11 @@ class AiAnnotationRepository(
 
     private val summaryFallbackModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
+                maxOutputTokens = 1536
                 thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
+                    thinkingLevel = ThinkingLevel.LOW
                 }
             },
             systemInstruction = systemPrompt
@@ -191,11 +197,10 @@ class AiAnnotationRepository(
         excerpt: String
     ): AiAnnotationResult {
         val prompt = """
-            Analisis kutipan buku berikut untuk dibuatkan anotasi otomatis premium:
-            Judul Buku: $bookTitle
-            Bab: ${chapterTitle.ifBlank { "Umum" }}
+            Buat anotasi singkat & tajam untuk kutipan buku berikut:
+            Judul: $bookTitle | Bab: ${chapterTitle.ifBlank { "Umum" }}
             Kutipan:
-            "${excerpt.take(3000)}"
+            "${excerpt.take(1600)}"
         """.trimIndent()
 
         val userKey = customApiKeyProvider().trim()
@@ -204,14 +209,7 @@ class AiAnnotationRepository(
         } else {
             try {
                 runWithFallback(primaryModel, fallbackModel) { model ->
-                    val buffer = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            buffer.append(delta)
-                        }
-                    }
-                    buffer.toString()
+                    model.generateContent(prompt).text.orEmpty()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -272,11 +270,10 @@ class AiAnnotationRepository(
         onChunk: (String) -> Unit
     ): String {
         val prompt = """
-            Berikan ringkasan eksekutif yang elegan dalam Bahasa Indonesia (maksimal 3 poin bernomor yang padat dan jernih) untuk bab berikut:
-            Buku: $bookTitle
-            Bab: $chapterTitle
+            Berikan ringkasan eksekutif dalam Bahasa Indonesia (maksimal 3 poin bernomor yang padat dan jernih):
+            Buku: $bookTitle | Bab: $chapterTitle
             Teks:
-            ${textBody.take(6000)}
+            ${textBody.take(3600)}
         """.trimIndent()
 
         val userKey = customApiKeyProvider().trim()
@@ -332,7 +329,7 @@ class AiAnnotationRepository(
                 put("generationConfig", JSONObject().apply {
                     put("responseMimeType", "application/json")
                     put("responseSchema", schemaJson)
-                    put("maxOutputTokens", 2048)
+                    put("maxOutputTokens", 900)
                 })
             }
             callUserKeyWithFallback(apiKey, payload)
@@ -343,19 +340,28 @@ class AiAnnotationRepository(
             val payload = JSONObject().apply {
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPromptText))))
                 put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
-                put("generationConfig", JSONObject().put("maxOutputTokens", 1200))
+                put("generationConfig", JSONObject().put("maxOutputTokens", 650))
             }
             callUserKeyWithFallback(apiKey, payload)
         }
 
     private suspend fun callUserKeyWithFallback(apiKey: String, payload: JSONObject): String {
-        val models = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
+        val defaultOrder = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
+        val cached = preferredRestModel
+        val models = if (cached != null && cached in defaultOrder) {
+            listOf(cached) + defaultOrder.filterNot { it == cached }
+        } else {
+            defaultOrder
+        }
         var lastException: Exception? = null
-        for (model in models) {
+        for ((idx, model) in models.withIndex()) {
+            val timeoutMs = if (idx == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
             try {
-                return withTimeout(PRIMARY_TIMEOUT_MS) {
+                val res = withTimeout(timeoutMs) {
                     executeGeminiRestCall(apiKey, model, payload)
                 }
+                preferredRestModel = model
+                return res
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 lastException = e
@@ -376,8 +382,8 @@ class AiAnnotationRepository(
         val endpoint = "$GEMINI_REST_BASE/$model:generateContent"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 25_000
+            connectTimeout = 8_000
+            readTimeout = 14_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("x-goog-api-key", apiKey)

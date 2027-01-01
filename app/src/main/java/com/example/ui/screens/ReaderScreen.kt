@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Brightness6
@@ -54,9 +56,12 @@ import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.NavigateBefore
+import androidx.compose.material.icons.rounded.NavigateNext
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Summarize
@@ -143,10 +148,12 @@ import com.example.ui.theme.SoftPaperReaderPalette
 import com.example.ui.theme.SubtleTaupe
 import com.example.ui.theme.WarmGoldBright
 import com.example.ui.theme.WarmIvory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private data class FlatParagraph(
@@ -215,6 +222,8 @@ fun ReaderScreen(
     var showTypographySheet by remember { mutableStateOf(false) }
     var showTtsBar by remember { mutableStateOf(ttsState.isPlaying) }
     var showPassageToolSheet by remember { mutableStateOf(false) }
+    var showTocSheet by remember { mutableStateOf(false) }
+    var showSearchSheet by remember { mutableStateOf(false) }
     var autoScrollEnabled by remember { mutableStateOf(false) }
     var selectedExcerpt by remember { mutableStateOf("") }
     var selectedChapterTitle by remember { mutableStateOf(book.chapterTitle) }
@@ -223,6 +232,12 @@ fun ReaderScreen(
     var manualNoteInput by remember { mutableStateOf("") }
     var copiedFeedback by remember { mutableStateOf(false) }
     var lastAiQueryExcerpt by remember { mutableStateOf("") }
+    var searchQuery by remember(book.id) { mutableStateOf("") }
+    var searchMatches by remember(book.id) { mutableStateOf<List<InBookSearchMatch>>(emptyList()) }
+    var totalSearchMatches by remember(book.id) { mutableIntStateOf(0) }
+    var isSearching by remember(book.id) { mutableStateOf(false) }
+    var activeMatchIndex by remember(book.id) { mutableIntStateOf(0) }
+    var transientHighlightIndex by remember(book.id) { mutableStateOf<Int?>(null) }
 
     // Map saved annotations by paragraph index only when excerpt actually belongs to a paragraph
     val annotationsByParagraph = remember(bookAnnotations) {
@@ -252,6 +267,74 @@ fun ReaderScreen(
                     )
                 }
             }
+        }
+    }
+
+    val chapterNavItems = remember(content) {
+        if (content == null || content.isPdf || content.isError) emptyList()
+        else buildChapterNavItems(content.chapters)
+    }
+
+    // Precompute matching highlight colors once per book/annotation change instead of per visible paragraph during scroll
+    val paragraphHighlightMap = remember(annotationsByParagraph, flatItems) {
+        if (annotationsByParagraph.isEmpty() || flatItems.isEmpty()) emptyMap()
+        else buildMap<Int, HighlightColorKey> {
+            annotationsByParagraph.forEach { (idx, anns) ->
+                val para = flatItems.getOrNull(idx) ?: return@forEach
+                val match = anns.firstOrNull { ann ->
+                    val probe = ann.excerpt.trim().take(24)
+                    probe.isNotEmpty() && para.text.contains(probe, ignoreCase = true)
+                }
+                if (match != null) put(idx, match.parsedColor)
+            }
+        }
+    }
+
+    // Precompute TextStyles once per typography/theme change
+    val paragraphTextStyle = remember(bodyFont, preferences.fontSizeSp, preferences.lineHeightMultiplier, palette.textPrimary) {
+        androidx.compose.ui.text.TextStyle(
+            fontFamily = bodyFont,
+            fontSize = preferences.fontSizeSp.sp,
+            lineHeight = (preferences.fontSizeSp * preferences.lineHeightMultiplier).sp,
+            color = palette.textPrimary,
+            textAlign = TextAlign.Start
+        )
+    }
+    val chapterHeadingStyle = remember(preferences.fontSizeSp, palette.accent) {
+        androidx.compose.ui.text.TextStyle(
+            fontFamily = PlayfairDisplayFontFamily,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = (preferences.fontSizeSp + 6).sp,
+            lineHeight = ((preferences.fontSizeSp + 6) * 1.25).sp,
+            color = palette.accent
+        )
+    }
+
+    LaunchedEffect(searchQuery, flatItems) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.length < 2 || flatItems.isEmpty()) {
+            searchMatches = emptyList()
+            totalSearchMatches = 0
+            activeMatchIndex = 0
+            isSearching = false
+            return@LaunchedEffect
+        }
+        isSearching = true
+        delay(220L)
+        val result = withContext(Dispatchers.Default) {
+            val searchable = flatItems.map { SearchableParagraph(it.globalIndex, it.chapterTitle, it.text) }
+            searchInBook(searchable, trimmed)
+        }
+        searchMatches = result.matches
+        totalSearchMatches = result.totalCount
+        activeMatchIndex = 0
+        isSearching = false
+    }
+
+    LaunchedEffect(transientHighlightIndex) {
+        if (transientHighlightIndex != null) {
+            delay(2200L)
+            transientHighlightIndex = null
         }
     }
 
@@ -285,19 +368,12 @@ fun ReaderScreen(
         }
     }
 
-    // Zero-jank progress tracking using snapshotFlow + debounce
-    val currentVisibleIndex by remember { derivedStateOf { listState.firstVisibleItemIndex } }
-    val textProgressPercent by remember(flatItems.size) {
-        derivedStateOf {
-            if (flatItems.isEmpty()) 0
-            else (((currentVisibleIndex.toFloat() / (flatItems.size - 1).coerceAtLeast(1).toFloat()) * 100f).roundToInt()).coerceIn(0, 100)
-        }
-    }
+    // Zero-jank progress tracking using snapshotFlow + debounce (never read directly in root ReaderScreen scope!)
     LaunchedEffect(book.id, flatItems.size, didInitialScroll) {
         if (flatItems.isNotEmpty() && didInitialScroll) {
             snapshotFlow { listState.firstVisibleItemIndex }
                 .distinctUntilChanged()
-                .debounce(500L)
+                .debounce(550L)
                 .collect { idx ->
                     val safeIdx = idx.coerceIn(0, flatItems.lastIndex)
                     val item = flatItems[safeIdx]
@@ -321,16 +397,47 @@ fun ReaderScreen(
         }
     }
 
-    val currentPdfPage by remember { derivedStateOf { pdfListState.firstVisibleItemIndex } }
     LaunchedEffect(book.id, content?.isPdf, content?.pdfPageCount, didInitialPdfScroll) {
         if (content?.isPdf == true && (content.pdfPageCount) > 0 && didInitialPdfScroll) {
             snapshotFlow { pdfListState.firstVisibleItemIndex }
                 .distinctUntilChanged()
-                .debounce(500L)
+                .debounce(550L)
                 .collect { idx ->
                     val safeIdx = idx.coerceIn(0, (content.pdfPageCount - 1).coerceAtLeast(0))
                     onPositionChanged(safeIdx, content.pdfPageCount, safeIdx, "Halaman ${safeIdx + 1}")
                 }
+        }
+    }
+
+    val readCurrentVisibleIndex: () -> Int = { listState.firstVisibleItemIndex }
+    val readCurrentPdfPage: () -> Int = { pdfListState.firstVisibleItemIndex }
+    val readActiveChapterPos: () -> Int = {
+        val activeChapIdx = flatItems.getOrNull(listState.firstVisibleItemIndex)?.chapterIndex
+        if (activeChapIdx == null) -1 else chapterNavItems.indexOfFirst { it.chapterIndex == activeChapIdx }
+    }
+
+    val jumpToParagraph: (Int, Boolean) -> Unit = { targetIdx, pulse ->
+        if (flatItems.isNotEmpty()) {
+            autoScrollEnabled = false
+            val safeIdx = targetIdx.coerceIn(0, flatItems.lastIndex)
+            scope.launch {
+                listState.scrollToItem(safeIdx)
+            }
+            if (pulse) {
+                transientHighlightIndex = safeIdx
+            }
+        }
+    }
+
+    val jumpToPdfPage: (Int) -> Unit = { targetIdx ->
+        val pageCount = content?.pdfPageCount ?: 0
+        if (pageCount > 0) {
+            pdfZoom = 1f
+            pdfPanX = 0f
+            val safeIdx = targetIdx.coerceIn(0, pageCount - 1)
+            scope.launch {
+                pdfListState.scrollToItem(safeIdx)
+            }
         }
     }
 
@@ -549,53 +656,54 @@ fun ReaderScreen(
                         contentType = { _, item -> if (item.isChapterStart) "chapter_start" else "para" }
                     ) { _, para ->
                         val isTtsActive = ttsState.isPlaying && ttsState.currentIndex == para.globalIndex
-                        val highlightKey = annotationsByParagraph[para.globalIndex]?.firstOrNull { ann ->
-                            val probe = ann.excerpt.trim().take(24)
-                            probe.isNotEmpty() && para.text.contains(probe, ignoreCase = true)
-                        }?.parsedColor
-                        val highlightColor = highlightKey?.let { highlightColorForKey(it) }
-                        val bgTint = when {
-                            isTtsActive -> palette.highlightFill
-                            highlightColor != null -> highlightColor.copy(alpha = 0.14f)
-                            else -> Color.Transparent
-                        }
-                        val barColor = when {
-                            isTtsActive -> palette.accent
-                            highlightColor != null -> highlightColor
-                            else -> null
-                        }
+                        val isSearchPulse = transientHighlightIndex == para.globalIndex
+                        val highlightColor = paragraphHighlightMap[para.globalIndex]?.let { highlightColorForKey(it) }
+                        val hasDecoration = isSearchPulse || isTtsActive || highlightColor != null
 
-                        Column(
-                            modifier = Modifier
+                        val containerMod = if (!hasDecoration) {
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { openPassageTool(para) }
+                                .padding(vertical = 2.dp)
+                        } else {
+                            val bgTint = when {
+                                isSearchPulse -> palette.accent.copy(alpha = 0.22f)
+                                isTtsActive -> palette.highlightFill
+                                else -> highlightColor!!.copy(alpha = 0.14f)
+                            }
+                            val barColor = if (isSearchPulse || isTtsActive) palette.accent else highlightColor!!
+                            Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(bgTint)
-                                .drawBehind {
-                                    if (barColor != null) {
-                                        drawRect(
-                                            color = barColor,
-                                            topLeft = Offset(0f, 6f),
-                                            size = Size(6f, size.height - 12f)
+                                .then(
+                                    if (isSearchPulse) {
+                                        Modifier.border(
+                                            width = 0.9.dp,
+                                            color = palette.accent.copy(alpha = 0.65f),
+                                            shape = RoundedCornerShape(10.dp)
                                         )
+                                    } else {
+                                        Modifier
                                     }
+                                )
+                                .drawBehind {
+                                    drawRect(
+                                        color = barColor,
+                                        topLeft = Offset(0f, 6f),
+                                        size = Size(6f, size.height - 12f)
+                                    )
                                 }
                                 .clickable { openPassageTool(para) }
-                                .padding(
-                                    start = if (barColor != null) 12.dp else 0.dp,
-                                    end = if (barColor != null) 8.dp else 0.dp,
-                                    top = if (barColor != null) 6.dp else 2.dp,
-                                    bottom = if (barColor != null) 6.dp else 2.dp
-                                )
-                        ) {
+                                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                        }
+
+                        Column(modifier = containerMod) {
                             if (para.isChapterStart) {
                                 Spacer(Modifier.height(14.dp))
                                 Text(
                                     text = para.chapterTitle,
-                                    fontFamily = PlayfairDisplayFontFamily,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = (preferences.fontSizeSp + 6).sp,
-                                    lineHeight = ((preferences.fontSizeSp + 6) * 1.25).sp,
-                                    color = palette.accent
+                                    style = chapterHeadingStyle
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Box(
@@ -608,11 +716,7 @@ fun ReaderScreen(
                             }
                             Text(
                                 text = para.text,
-                                fontFamily = bodyFont,
-                                fontSize = preferences.fontSizeSp.sp,
-                                lineHeight = (preferences.fontSizeSp * preferences.lineHeightMultiplier).sp,
-                                color = palette.textPrimary,
-                                textAlign = TextAlign.Start
+                                style = paragraphTextStyle
                             )
                         }
                     }
@@ -695,18 +799,29 @@ fun ReaderScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val progressLabel = when {
-                            content?.isPdf == true -> "Hal. ${currentPdfPage + 1} / ${content.pdfPageCount} · geser ↓"
-                            flatItems.isNotEmpty() -> "$textProgressPercent% · ketuk paragraf untuk alat baca"
-                            else -> book.author
-                        }
-                        Text(
-                            text = progressLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        ReaderProgressSubtitle(
+                            isPdf = content?.isPdf == true,
+                            pdfPageCount = content?.pdfPageCount ?: 0,
+                            totalParagraphs = flatItems.size,
+                            totalChapters = chapterNavItems.size,
+                            authorFallback = book.author,
+                            accentColor = palette.accent,
+                            readCurrentPdfPage = readCurrentPdfPage,
+                            readCurrentVisibleIndex = readCurrentVisibleIndex,
+                            readActiveChapterPos = readActiveChapterPos
                         )
+                    }
+                    if (content != null && !content.isError) {
+                        IconButton(
+                            onClick = { showTocSheet = true },
+                            modifier = Modifier.testTag("reader_toc_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                contentDescription = if (content.isPdf) "Navigasi halaman" else "Daftar isi",
+                                tint = palette.textPrimary
+                            )
+                        }
                     }
                     if (content?.isPdf == true) {
                         IconButton(
@@ -716,13 +831,14 @@ fun ReaderScreen(
                         }
                     } else if (content != null && !content.isError) {
                         IconButton(
-                            onClick = {
-                                val firstVisible = flatItems.getOrNull(currentVisibleIndex)
-                                if (firstVisible != null) openPassageTool(firstVisible)
-                            },
-                            modifier = Modifier.testTag("reader_ai_button")
+                            onClick = { showSearchSheet = true },
+                            modifier = Modifier.testTag("reader_search_button")
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Alat baca & AI", tint = palette.accent)
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Cari dalam buku",
+                                tint = if (searchMatches.isNotEmpty()) palette.accent else palette.textPrimary
+                            )
                         }
                     }
                     IconButton(onClick = { showControls = false }) {
@@ -795,7 +911,7 @@ fun ReaderScreen(
                                 Surface(
                                     onClick = {
                                         if (ttsState.currentIndex < 0 && flatItems.isNotEmpty()) {
-                                            onTtsPlayFrom(currentVisibleIndex.coerceIn(0, flatItems.lastIndex))
+                                            onTtsPlayFrom(readCurrentVisibleIndex().coerceIn(0, flatItems.lastIndex))
                                         } else {
                                             onTtsToggle()
                                         }
@@ -850,6 +966,34 @@ fun ReaderScreen(
                     }
                 }
 
+                if (searchMatches.isNotEmpty() && content?.isPdf == false) {
+                    FloatingSearchNavigatorBar(
+                        query = searchQuery,
+                        activeIndex = activeMatchIndex.coerceIn(0, searchMatches.lastIndex),
+                        resultCount = searchMatches.size,
+                        totalCount = totalSearchMatches,
+                        palette = palette,
+                        onPrev = {
+                            val prev = if (activeMatchIndex <= 0) searchMatches.lastIndex else activeMatchIndex - 1
+                            activeMatchIndex = prev
+                            jumpToParagraph(searchMatches[prev].globalIndex, true)
+                        },
+                        onNext = {
+                            val next = if (activeMatchIndex >= searchMatches.lastIndex) 0 else activeMatchIndex + 1
+                            activeMatchIndex = next
+                            jumpToParagraph(searchMatches[next].globalIndex, true)
+                        },
+                        onOpenSearch = { showSearchSheet = true },
+                        onClose = {
+                            searchQuery = ""
+                            searchMatches = emptyList()
+                            totalSearchMatches = 0
+                            activeMatchIndex = 0
+                            transientHighlightIndex = null
+                        }
+                    )
+                }
+
                 if (showControls) {
                     Surface(
                         color = palette.surface.copy(alpha = 0.94f),
@@ -859,41 +1003,28 @@ fun ReaderScreen(
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                             if (content?.isPdf == true) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    IconButton(onClick = {
-                                        val target = (currentPdfPage - 1).coerceAtLeast(0)
+                                ReaderPdfSliderBar(
+                                    pageCount = content.pdfPageCount,
+                                    pdfSliderDraft = pdfSliderDraft,
+                                    accentColor = palette.accent,
+                                    iconColor = palette.textPrimary,
+                                    readCurrentPdfPage = readCurrentPdfPage,
+                                    onDraftChange = { pdfSliderDraft = it },
+                                    onJumpToPage = { target ->
+                                        pdfSliderDraft = null
                                         scope.launch { pdfListState.scrollToItem(target) }
-                                    }) {
-                                        Icon(Icons.Rounded.SkipPrevious, contentDescription = "Halaman sebelumnya", tint = palette.textPrimary)
                                     }
-                                    val maxPageIdx = (content.pdfPageCount - 1).coerceAtLeast(1)
-                                    val sliderValue = pdfSliderDraft ?: currentPdfPage.toFloat()
-                                    Slider(
-                                        value = sliderValue.coerceIn(0f, maxPageIdx.toFloat()),
-                                        onValueChange = { page -> pdfSliderDraft = page },
-                                        onValueChangeFinished = {
-                                            val target = (pdfSliderDraft ?: currentPdfPage.toFloat())
-                                                .roundToInt()
-                                                .coerceIn(0, (content.pdfPageCount - 1).coerceAtLeast(0))
-                                            pdfSliderDraft = null
-                                            scope.launch { pdfListState.scrollToItem(target) }
-                                        },
-                                        valueRange = 0f..maxPageIdx.toFloat(),
-                                        colors = SliderDefaults.colors(thumbColor = palette.accent, activeTrackColor = palette.accent),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    IconButton(onClick = {
-                                        val target = (currentPdfPage + 1).coerceAtMost((content.pdfPageCount - 1).coerceAtLeast(0))
-                                        scope.launch { pdfListState.scrollToItem(target) }
-                                    }) {
-                                        Icon(Icons.Rounded.SkipNext, contentDescription = "Halaman berikutnya", tint = palette.textPrimary)
-                                    }
-                                }
+                                )
                             } else {
+                                if (chapterNavItems.size > 1) {
+                                    ReaderBottomChapterBar(
+                                        chapters = chapterNavItems,
+                                        palette = palette,
+                                        readActiveChapterPos = readActiveChapterPos,
+                                        onJumpToChapter = { targetIdx -> jumpToParagraph(targetIdx, true) },
+                                        onOpenToc = { showTocSheet = true }
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -904,7 +1035,7 @@ fun ReaderScreen(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val cur = flatItems.getOrNull(currentVisibleIndex)
+                                            val cur = flatItems.getOrNull(readCurrentVisibleIndex())
                                             if (cur != null) openPassageTool(cur)
                                         }
                                     ) {
@@ -919,7 +1050,7 @@ fun ReaderScreen(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val cur = flatItems.getOrNull(currentVisibleIndex)
+                                            val cur = flatItems.getOrNull(readCurrentVisibleIndex())
                                             if (cur != null) {
                                                 selectedExcerpt = cur.text
                                                 selectedChapterTitle = cur.chapterTitle
@@ -1374,6 +1505,60 @@ fun ReaderScreen(
                 }
             }
         }
+
+        // Table of Contents / PDF Quick Page Jump & Annotations Sheet
+        if (showTocSheet && content != null && !content.isError) {
+            val activeChapterIdxSnapshot = remember(showTocSheet) {
+                chapterNavItems.getOrNull(readActiveChapterPos())?.chapterIndex ?: -1
+            }
+            val currentPdfPageSnapshot = remember(showTocSheet) { readCurrentPdfPage() }
+            ReaderTocSheet(
+                bookTitle = content.title.ifBlank { book.title },
+                isPdf = content.isPdf,
+                chapters = chapterNavItems,
+                activeChapterIndex = activeChapterIdxSnapshot,
+                pdfPageCount = content.pdfPageCount,
+                currentPdfPage = currentPdfPageSnapshot,
+                bookAnnotations = bookAnnotations,
+                palette = palette,
+                onSelectChapter = { item ->
+                    showTocSheet = false
+                    jumpToParagraph(item.startGlobalIndex, true)
+                },
+                onSelectPdfPage = { targetPage ->
+                    showTocSheet = false
+                    jumpToPdfPage(targetPage)
+                },
+                onSelectAnnotation = { ann ->
+                    showTocSheet = false
+                    if (content.isPdf) {
+                        jumpToPdfPage(ann.pageNumber)
+                    } else {
+                        jumpToParagraph(ann.pageNumber, true)
+                    }
+                },
+                onDismiss = { showTocSheet = false }
+            )
+        }
+
+        // In-Book Text Search Sheet
+        if (showSearchSheet && content != null && !content.isError) {
+            ReaderSearchSheet(
+                isPdf = content.isPdf,
+                query = searchQuery,
+                isSearching = isSearching,
+                totalMatches = totalSearchMatches,
+                matches = searchMatches,
+                palette = palette,
+                onQueryChange = { searchQuery = it },
+                onSelectMatch = { matchIdx, match ->
+                    activeMatchIndex = matchIdx
+                    showSearchSheet = false
+                    jumpToParagraph(match.globalIndex, true)
+                },
+                onDismiss = { showSearchSheet = false }
+            )
+        }
     }
 }
 
@@ -1396,10 +1581,13 @@ private fun PdfScrollablePageItem(
 
     LaunchedEffect(uriString, pageIndex) {
         if (bitmap == null) {
+            // Brief settle delay skips intermediate pages during rapid flings so landing page renders first
+            delay(45L)
             bitmap = BookEngine.renderPdfPageBitmap(context, uri, expectedSize, pageIndex)
         }
-        // Pre-fetch next page smoothly in background for zero-stutter continuous scrolling
+        // Pre-fetch next page only after scrolling pauses briefly
         if (pageIndex + 1 < totalPages && BookEngine.getCachedPdfPage(uriString, pageIndex + 1) == null) {
+            delay(180L)
             BookEngine.renderPdfPageBitmap(context, uri, expectedSize, pageIndex + 1)
         }
     }
@@ -1462,5 +1650,147 @@ private fun ReaderSliderRow(
                 inactiveTrackColor = accent.copy(alpha = 0.2f)
             )
         )
+    }
+}
+
+@Composable
+private fun ReaderProgressSubtitle(
+    isPdf: Boolean,
+    pdfPageCount: Int,
+    totalParagraphs: Int,
+    totalChapters: Int,
+    authorFallback: String,
+    accentColor: Color,
+    readCurrentPdfPage: () -> Int,
+    readCurrentVisibleIndex: () -> Int,
+    readActiveChapterPos: () -> Int
+) {
+    val label by remember(isPdf, pdfPageCount, totalParagraphs, totalChapters, authorFallback) {
+        derivedStateOf {
+            when {
+                isPdf -> "Hal. ${readCurrentPdfPage() + 1} / $pdfPageCount · geser ↓"
+                totalParagraphs > 0 -> {
+                    val idx = readCurrentVisibleIndex()
+                    val pct = (((idx.toFloat() / (totalParagraphs - 1).coerceAtLeast(1).toFloat()) * 100f).roundToInt()).coerceIn(0, 100)
+                    val chPos = readActiveChapterPos()
+                    val chapLabel = if (totalChapters > 1 && chPos >= 0) " · Bab ${chPos + 1}/$totalChapters" else ""
+                    "$pct%$chapLabel"
+                }
+                else -> authorFallback
+            }
+        }
+    }
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = accentColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
+@Composable
+private fun ReaderPdfSliderBar(
+    pageCount: Int,
+    pdfSliderDraft: Float?,
+    accentColor: Color,
+    iconColor: Color,
+    readCurrentPdfPage: () -> Int,
+    onDraftChange: (Float) -> Unit,
+    onJumpToPage: (Int) -> Unit
+) {
+    val currentPage by remember { derivedStateOf { readCurrentPdfPage() } }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        IconButton(onClick = { onJumpToPage((currentPage - 1).coerceAtLeast(0)) }) {
+            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Halaman sebelumnya", tint = iconColor)
+        }
+        val maxPageIdx = (pageCount - 1).coerceAtLeast(1)
+        val sliderValue = pdfSliderDraft ?: currentPage.toFloat()
+        Slider(
+            value = sliderValue.coerceIn(0f, maxPageIdx.toFloat()),
+            onValueChange = onDraftChange,
+            onValueChangeFinished = {
+                val target = (pdfSliderDraft ?: currentPage.toFloat())
+                    .roundToInt()
+                    .coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                onJumpToPage(target)
+            },
+            valueRange = 0f..maxPageIdx.toFloat(),
+            colors = SliderDefaults.colors(thumbColor = accentColor, activeTrackColor = accentColor),
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(onClick = { onJumpToPage((currentPage + 1).coerceAtMost((pageCount - 1).coerceAtLeast(0))) }) {
+            Icon(Icons.Rounded.SkipNext, contentDescription = "Halaman berikutnya", tint = iconColor)
+        }
+    }
+}
+
+@Composable
+private fun ReaderBottomChapterBar(
+    chapters: List<ChapterNavItem>,
+    palette: com.example.ui.theme.ReaderPalette,
+    readActiveChapterPos: () -> Int,
+    onJumpToChapter: (Int) -> Unit,
+    onOpenToc: () -> Unit
+) {
+    val activePos by remember(chapters) { derivedStateOf { readActiveChapterPos() } }
+    val canGoPrev = activePos > 0
+    val canGoNext = activePos in 0 until chapters.lastIndex
+    val currentTitle = chapters.getOrNull(activePos)?.title.orEmpty()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        IconButton(
+            enabled = canGoPrev,
+            onClick = {
+                val prev = chapters.getOrNull(activePos - 1)
+                if (prev != null) onJumpToChapter(prev.startGlobalIndex)
+            },
+            modifier = Modifier.testTag("reader_prev_chapter_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NavigateBefore,
+                contentDescription = "Bab sebelumnya",
+                tint = if (canGoPrev) palette.accent else palette.textSecondary.copy(alpha = 0.35f)
+            )
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onOpenToc)
+                .padding(horizontal = 8.dp)
+        ) {
+            Text(
+                text = currentTitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+        }
+        IconButton(
+            enabled = canGoNext,
+            onClick = {
+                val next = chapters.getOrNull(activePos + 1)
+                if (next != null) onJumpToChapter(next.startGlobalIndex)
+            },
+            modifier = Modifier.testTag("reader_next_chapter_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NavigateNext,
+                contentDescription = "Bab berikutnya",
+                tint = if (canGoNext) palette.accent else palette.textSecondary.copy(alpha = 0.35f)
+            )
+        }
     }
 }

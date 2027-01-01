@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 sealed interface AiUiState {
@@ -158,6 +159,7 @@ class NoctisViewModel @JvmOverloads constructor(
 
     private var progressDebounceJob: Job? = null
     private var openBookJob: Job? = null
+    private var coverExtractionJob: Job? = null
     private var aiJob: Job? = null
     private var sessionStartMillis: Long = 0L
     private var sessionStartPage: Int = 0
@@ -229,6 +231,8 @@ class NoctisViewModel @JvmOverloads constructor(
 
     fun openBook(book: BookRecord, autoStartTts: Boolean = false) {
         openBookJob?.cancel()
+        // Yield 100% of SAF disk I/O to book opening
+        coverExtractionJob?.cancel()
         _activeBook.value = book
         _activeBookContent.value = null
         _isContentLoading.value = true
@@ -237,7 +241,7 @@ class NoctisViewModel @JvmOverloads constructor(
         sessionLatestPage = book.currentPage
         openBookJob = viewModelScope.launch {
             val content = try {
-                withTimeout(22_000L) {
+                withTimeout(30_000L) {
                     BookEngine.loadBookContent(appContext, book)
                 }
             } catch (e: TimeoutCancellationException) {
@@ -283,7 +287,9 @@ class NoctisViewModel @JvmOverloads constructor(
             }
 
             if (!content.isPdf && !content.isError) {
-                val flatParagraphs = content.chapters.flatMap { it.paragraphs }
+                val flatParagraphs = withContext(Dispatchers.Default) {
+                    content.chapters.flatMap { it.paragraphs }
+                }
                 val safeIdx = book.currentPage.coerceIn(0, (flatParagraphs.size - 1).coerceAtLeast(0))
                 ttsController.setQueue(flatParagraphs, safeIdx)
                 if (autoStartTts && flatParagraphs.isNotEmpty()) {
@@ -456,7 +462,8 @@ class NoctisViewModel @JvmOverloads constructor(
                     }
                 )
                 // Extract original covers in background after books appear in UI
-                launch {
+                coverExtractionJob?.cancel()
+                coverExtractionJob = launch {
                     discovered.forEach { BookEngine.ensureCoverForDiscovered(appContext, it) }
                 }
             } catch (e: CancellationException) {
@@ -530,7 +537,8 @@ class NoctisViewModel @JvmOverloads constructor(
                     "Format file belum didukung. Gunakan .epub, .pdf, .txt, .md, .html, atau .fb2."
                 }
             )
-            launch {
+            coverExtractionJob?.cancel()
+            coverExtractionJob = launch {
                 discoveredList.forEach { BookEngine.ensureCoverForDiscovered(appContext, it) }
             }
         }
