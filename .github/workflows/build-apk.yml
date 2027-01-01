@@ -44,6 +44,18 @@ jobs:
             echo "Warning: sdkmanager not found; relying on preinstalled SDK in $SDK_DIR"
           fi
 
+      - name: Restore google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Restored app/google-services.json from GitHub Secret."
+          elif [ ! -f app/google-services.json ]; then
+            echo "::error::app/google-services.json tidak ditemukan. Tambahkan isi file app/google-services.json dari AI Studio ke GitHub Secret bernama GOOGLE_SERVICES_JSON (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+
       - name: Prepare debug keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
