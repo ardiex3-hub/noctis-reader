@@ -1,0 +1,461 @@
+package com.example
+
+import android.app.Application
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Display
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.LocalLibrary
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.LocalLibrary
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.DataUiState
+import com.example.data.configureAppCheck
+import com.example.data.signOutUser
+import com.example.ui.NoctisViewModel
+import com.example.ui.screens.AnnotationsScreen
+import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.ReaderScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.ShelfScreen
+import com.example.ui.screens.StatsScreen
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.GoldContainer
+import com.example.ui.theme.MutedParchment
+import com.example.ui.theme.NoctisTheme
+import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.SlateSurface
+import com.example.ui.theme.WarmGoldBright
+import com.example.ui.theme.WarmIvory
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import kotlin.math.roundToInt
+
+private enum class NoctisTab(
+    val labelRes: Int,
+    val activeIcon: ImageVector,
+    val inactiveIcon: ImageVector,
+    val testTag: String
+) {
+    SHELF(R.string.nav_shelf, Icons.Rounded.AutoStories, Icons.Outlined.AutoStories, "tab_shelf"),
+    LIBRARY(R.string.nav_library, Icons.Rounded.LocalLibrary, Icons.Outlined.LocalLibrary, "tab_library"),
+    ANNOTATIONS(R.string.nav_annotations, Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, "tab_annotations"),
+    STATS(R.string.nav_stats, Icons.Rounded.BarChart, Icons.Outlined.BarChart, "tab_stats"),
+    SETTINGS(R.string.nav_settings, Icons.Rounded.Person, Icons.Outlined.Person, "tab_settings")
+}
+
+class MainActivity : ComponentActivity() {
+
+    private var activeRefreshRateHz: Int = 60
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
+        configureAppCheck(this, intent)
+
+        // STEP 2: Request highest supported refresh rate (up to 120Hz+) for ultra-smooth 3D animations
+        activeRefreshRateHz = enableHighRefreshRate()
+
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb()),
+            navigationBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb())
+        )
+
+        setContent {
+            NoctisTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = ObsidianBlack) {
+                    NoctisRoot(refreshRateHz = activeRefreshRateHz)
+                }
+            }
+        }
+    }
+
+    private fun enableHighRefreshRate(): Int {
+        return try {
+            val displayManager = getSystemService(DisplayManager::class.java)
+            val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 60
+            val currentMode = display.mode
+            val bestMode = display.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: currentMode
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val attrs = window.attributes
+                attrs.preferredDisplayModeId = bestMode.modeId
+                window.attributes = attrs
+            }
+            bestMode.refreshRate.roundToInt().coerceAtLeast(60)
+        } catch (_: Exception) {
+            60
+        }
+    }
+}
+
+@Composable
+private fun NoctisRoot(refreshRateHz: Int) {
+    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
+    } else {
+        val uid = user.uid
+        val app = LocalContext.current.applicationContext as Application
+        key(uid) {
+            val vm: NoctisViewModel = viewModel(
+                key = uid,
+                factory = viewModelFactory {
+                    initializer { NoctisViewModel(app) }
+                }
+            )
+            MainAppShell(
+                viewModel = vm,
+                userName = user.displayName ?: "Pembaca",
+                userEmail = user.email ?: "",
+                refreshRateHz = refreshRateHz
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainAppShell(
+    viewModel: NoctisViewModel,
+    userName: String,
+    userEmail: String,
+    refreshRateHz: Int
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember { CredentialManager.create(context) }
+
+    var activeTab by rememberSaveable { mutableStateOf(NoctisTab.SHELF) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val booksState by viewModel.booksState.collectAsStateWithLifecycle()
+    val annotationsState by viewModel.annotationsState.collectAsStateWithLifecycle()
+    val sessionsState by viewModel.sessionsState.collectAsStateWithLifecycle()
+    val foldersState by viewModel.foldersState.collectAsStateWithLifecycle()
+    val preferences by viewModel.preferencesState.collectAsStateWithLifecycle()
+    val scanStatus by viewModel.scanStatus.collectAsStateWithLifecycle()
+    val aiState by viewModel.aiState.collectAsStateWithLifecycle()
+    val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
+    val activeBookContent by viewModel.activeBookContent.collectAsStateWithLifecycle()
+    val isContentLoading by viewModel.isContentLoading.collectAsStateWithLifecycle()
+    val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
+    val syncMessage by viewModel.syncMessage.collectAsStateWithLifecycle()
+    val isSyncingNow by viewModel.isSyncingNow.collectAsStateWithLifecycle()
+
+    val books = (booksState as? DataUiState.Success)?.data.orEmpty()
+    val folders = (foldersState as? DataUiState.Success)?.data.orEmpty()
+
+    LaunchedEffect(syncMessage) {
+        val msg = syncMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSyncMessage()
+        }
+    }
+
+    // Play-Policy compliant SAF Folder Scanner & File Importer (zero broad storage permissions)
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.scanSafFolder(treeUri)
+        }
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importDocuments(uris)
+        }
+    }
+
+    val openBook = activeBook
+    if (openBook != null) {
+        ReaderScreen(
+            book = openBook,
+            content = activeBookContent,
+            isLoading = isContentLoading,
+            preferences = preferences,
+            ttsState = ttsState,
+            aiState = aiState,
+            onClose = { viewModel.closeBook() },
+            onPositionChanged = { page, total, chapter, title ->
+                viewModel.onReadingPositionChanged(openBook, page, total, chapter, title)
+            },
+            onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
+            onTtsToggle = { viewModel.ttsController.togglePlayPause() },
+            onTtsPlayFrom = { idx -> viewModel.ttsController.playFrom(idx) },
+            onTtsPrev = { viewModel.ttsController.previous() },
+            onTtsNext = { viewModel.ttsController.next() },
+            onTtsRateChange = { rate -> viewModel.ttsController.updateRate(rate) },
+            onTtsPitchChange = { pitch -> viewModel.ttsController.updatePitch(pitch) },
+            onTtsSleepTimer = { mins -> viewModel.ttsController.setSleepTimer(mins) },
+            onGenerateAiAnnotation = { bt, ct, ex -> viewModel.generateAiAnnotation(bt, ct, ex) },
+            onGenerateChapterSummary = { bt, ct, body -> viewModel.generateChapterSummary(bt, ct, body) },
+            onSaveAnnotation = { bookId, bookTitle, ch, page, ex, note, cat, col ->
+                viewModel.saveManualHighlight(bookId, bookTitle, ch, page, ex, note, cat, col)
+            },
+            onResetAiState = { viewModel.resetAiState() }
+        )
+        return
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(ObsidianBlack)) {
+        val useNavRail = maxWidth >= 600.dp
+
+        Scaffold(
+            containerColor = ObsidianBlack,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = {
+                SnackbarHost(snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        containerColor = SlateSurface,
+                        contentColor = WarmIvory,
+                        actionColor = ChampagneGold
+                    )
+                }
+            },
+            bottomBar = {
+                if (!useNavRail) {
+                    NavigationBar(
+                        containerColor = Color(0xFF0E1016).copy(alpha = 0.96f),
+                        contentColor = WarmIvory,
+                        tonalElevation = 0.dp,
+                        windowInsets = WindowInsets.navigationBars
+                    ) {
+                        NoctisTab.entries.forEach { tab ->
+                            val selected = activeTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { activeTab = tab },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.activeIcon else tab.inactiveIcon,
+                                        contentDescription = stringResource(tab.labelRes)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = WarmGoldBright,
+                                    selectedTextColor = WarmGoldBright,
+                                    indicatorColor = GoldContainer,
+                                    unselectedIconColor = MutedParchment.copy(alpha = 0.72f),
+                                    unselectedTextColor = MutedParchment.copy(alpha = 0.72f)
+                                ),
+                                modifier = Modifier.testTag(tab.testTag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useNavRail) {
+                    NavigationRail(
+                        containerColor = Color(0xFF0E1016),
+                        modifier = Modifier.statusBarsPadding()
+                    ) {
+                        NoctisTab.entries.forEach { tab ->
+                            val selected = activeTab == tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { activeTab = tab },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.activeIcon else tab.inactiveIcon,
+                                        contentDescription = stringResource(tab.labelRes)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = WarmGoldBright,
+                                    selectedTextColor = WarmGoldBright,
+                                    indicatorColor = GoldContainer,
+                                    unselectedIconColor = MutedParchment,
+                                    unselectedTextColor = MutedParchment
+                                )
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    AnimatedContent(
+                        targetState = activeTab,
+                        transitionSpec = {
+                            fadeIn(tween(220)) togetherWith fadeOut(tween(180))
+                        },
+                        label = "tab_crossfade"
+                    ) { tab ->
+                        when (tab) {
+                            NoctisTab.SHELF -> ShelfScreen(
+                                userName = userName,
+                                booksState = booksState,
+                                isSyncing = isSyncingNow || scanStatus.isScanning,
+                                refreshRateHz = refreshRateHz,
+                                onManualSync = { viewModel.triggerManualSync() },
+                                onScanFolderClick = { folderPickerLauncher.launch(null) },
+                                onOpenBook = { book, autoTts -> viewModel.openBook(book, autoTts) },
+                                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                                onMarkStatus = { book, st -> viewModel.markBookStatus(book, st) },
+                                onDeleteBook = { viewModel.deleteBook(it) },
+                                onOpenStats = { activeTab = NoctisTab.STATS }
+                            )
+                            NoctisTab.LIBRARY -> LibraryScreen(
+                                booksState = booksState,
+                                foldersState = foldersState,
+                                scanStatus = scanStatus,
+                                onScanFolderClick = { folderPickerLauncher.launch(null) },
+                                onImportFilesClick = {
+                                    documentPickerLauncher.launch(
+                                        arrayOf("application/epub+zip", "application/pdf")
+                                    )
+                                },
+                                onRescanFolder = { viewModel.rescanSavedFolder(it) },
+                                onRemoveFolder = { viewModel.removeFolder(it) },
+                                onOpenBook = { viewModel.openBook(it, false) },
+                                onDeleteBook = { viewModel.deleteBook(it) }
+                            )
+                            NoctisTab.ANNOTATIONS -> AnnotationsScreen(
+                                annotationsState = annotationsState,
+                                books = books,
+                                aiState = aiState,
+                                onGenerateAiAnnotation = { bt, ct, ex -> viewModel.generateAiAnnotation(bt, ct, ex) },
+                                onSaveAiAnnotation = { bookId, bt, ex, note, cat, col ->
+                                    viewModel.saveManualHighlight(bookId, bt, "", 0, ex, note, cat, col)
+                                },
+                                onResetAiState = { viewModel.resetAiState() },
+                                onDeleteAnnotation = { viewModel.deleteAnnotation(it) },
+                                onJumpToBook = { id ->
+                                    books.firstOrNull { it.id == id }?.let { viewModel.openBook(it, false) }
+                                }
+                            )
+                            NoctisTab.STATS -> StatsScreen(
+                                books = books,
+                                sessionsState = sessionsState,
+                                preferences = preferences,
+                                onUpdateDailyGoal = { mins ->
+                                    viewModel.updatePreferences { it.copy(dailyGoalMinutes = mins) }
+                                }
+                            )
+                            NoctisTab.SETTINGS -> SettingsScreen(
+                                userName = userName,
+                                userEmail = userEmail,
+                                refreshRateHz = refreshRateHz,
+                                preferences = preferences,
+                                folders = folders,
+                                onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
+                                onManualSync = { viewModel.triggerManualSync() },
+                                onScanFolderClick = { folderPickerLauncher.launch(null) },
+                                onSignOut = {
+                                    viewModel.ttsController.pause()
+                                    signOutUser(credentialManager, scope)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,174 @@
+package com.example.data
+
+import android.content.Context
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+data class TtsUiState(
+    val isReady: Boolean = false,
+    val isAvailable: Boolean = true,
+    val isPlaying: Boolean = false,
+    val currentIndex: Int = -1,
+    val rate: Float = 1.0f,
+    val pitch: Float = 1.0f,
+    val sleepMinutesLeft: Int = 0,
+    val statusMessage: String = ""
+)
+
+class TtsController(
+    context: Context,
+    private val scope: CoroutineScope
+) : TextToSpeech.OnInitListener {
+
+    private val appContext = context.applicationContext
+    private var tts: TextToSpeech? = null
+    private var queueItems: List<String> = emptyList()
+    private var activeIndex: Int = 0
+    private var sleepJob: Job? = null
+
+    private val _state = MutableStateFlow(TtsUiState())
+    val state: StateFlow<TtsUiState> = _state.asStateFlow()
+
+    init {
+        tts = TextToSpeech(appContext, this)
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val engine = tts ?: return
+            val idLocale = Locale.forLanguageTag("id-ID")
+            val result = engine.setLanguage(idLocale)
+            val msg = if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.getDefault())
+                "Suara bawaan sistem aktif"
+            } else {
+                // Select highest-quality natural Indonesian voice when available
+                val naturalVoice = engine.voices
+                    ?.filter { it.locale.language.equals("id", ignoreCase = true) && !it.isNetworkConnectionRequired }
+                    ?.maxByOrNull { it.quality }
+                if (naturalVoice != null) engine.voice = naturalVoice
+                "Suara natural Bahasa Indonesia aktif"
+            }
+            engine.setSpeechRate(_state.value.rate)
+            engine.setPitch(_state.value.pitch)
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    val idx = utteranceId?.removePrefix("noctis_")?.toIntOrNull() ?: return
+                    _state.value = _state.value.copy(isPlaying = true, currentIndex = idx)
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    val finishedIdx = utteranceId?.removePrefix("noctis_")?.toIntOrNull() ?: return
+                    val next = finishedIdx + 1
+                    if (_state.value.isPlaying && next < queueItems.size) {
+                        activeIndex = next
+                        speakCurrent()
+                    } else {
+                        _state.value = _state.value.copy(isPlaying = false)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    _state.value = _state.value.copy(isPlaying = false, statusMessage = "Gagal memutar audio TTS.")
+                }
+            })
+            _state.value = _state.value.copy(isReady = true, isAvailable = true, statusMessage = msg)
+        } else {
+            _state.value = _state.value.copy(
+                isReady = false,
+                isAvailable = false,
+                statusMessage = "Mesin Text-to-Speech tidak tersedia di perangkat ini."
+            )
+        }
+    }
+
+    fun setQueue(items: List<String>, startIndex: Int = 0) {
+        queueItems = items
+        activeIndex = startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+    }
+
+    fun playFrom(index: Int) {
+        if (!_state.value.isReady || queueItems.isEmpty()) return
+        activeIndex = index.coerceIn(0, queueItems.lastIndex)
+        _state.value = _state.value.copy(isPlaying = true, currentIndex = activeIndex)
+        speakCurrent()
+    }
+
+    fun togglePlayPause() {
+        if (!_state.value.isReady || queueItems.isEmpty()) return
+        if (_state.value.isPlaying) {
+            pause()
+        } else {
+            playFrom(if (_state.value.currentIndex >= 0) _state.value.currentIndex else activeIndex)
+        }
+    }
+
+    fun pause() {
+        tts?.stop()
+        _state.value = _state.value.copy(isPlaying = false)
+    }
+
+    fun next() {
+        if (queueItems.isEmpty()) return
+        playFrom((activeIndex + 1).coerceAtMost(queueItems.lastIndex))
+    }
+
+    fun previous() {
+        if (queueItems.isEmpty()) return
+        playFrom((activeIndex - 1).coerceAtLeast(0))
+    }
+
+    fun updateRate(rate: Float) {
+        val clamped = rate.coerceIn(0.6f, 1.8f)
+        tts?.setSpeechRate(clamped)
+        _state.value = _state.value.copy(rate = clamped)
+    }
+
+    fun updatePitch(pitch: Float) {
+        val clamped = pitch.coerceIn(0.7f, 1.3f)
+        tts?.setPitch(clamped)
+        _state.value = _state.value.copy(pitch = clamped)
+    }
+
+    fun setSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _state.value = _state.value.copy(sleepMinutesLeft = 0)
+            return
+        }
+        _state.value = _state.value.copy(sleepMinutesLeft = minutes)
+        sleepJob = scope.launch {
+            var remaining = minutes
+            while (remaining > 0) {
+                delay(60_000L)
+                remaining--
+                _state.value = _state.value.copy(sleepMinutesLeft = remaining)
+            }
+            pause()
+        }
+    }
+
+    private fun speakCurrent() {
+        val engine = tts ?: return
+        val text = queueItems.getOrNull(activeIndex)?.take(3900) ?: return
+        val params = Bundle()
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "noctis_$activeIndex")
+    }
+
+    fun release() {
+        sleepJob?.cancel()
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+    }
+}

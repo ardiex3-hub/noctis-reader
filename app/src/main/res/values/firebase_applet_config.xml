@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-noctis-9dba54f2-9fa3-4b1c-bc4f-25ac75434d73</string>
+    <string name="recaptcha_site_key" translatable="false">6LdbZlYuAAAAAApqqghboXng1F9OfI353NZ3mbr4</string>
+</resources>

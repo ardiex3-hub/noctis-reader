@@ -1,0 +1,6 @@
+{
+  "name": "Noctis",
+  "description": "Pembaca ePub dan PDF premium dengan mode gelap elegan, rak buku 3D interaktif, sinkronisasi cloud, anotasi otomatis AI, text-to-speech natural, pindai folder otomatis, dan statistik membaca.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

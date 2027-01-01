@@ -1,0 +1,123 @@
+{
+  "entities": {
+    "BookRecord": {
+      "title": "BookRecord",
+      "description": "Metadata buku dan progres membaca lintas perangkat milik pengguna.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Judul buku (1-200 karakter)" },
+        "author": { "type": "string", "description": "Nama penulis buku (0-120 karakter)" },
+        "format": { "type": "string", "enum": ["EPUB", "PDF", "CLASSIC"], "description": "Format file buku" },
+        "category": { "type": "string", "description": "Kategori atau rak buku (0-60 karakter)" },
+        "coverKey": { "type": "string", "description": "Kunci sampul visual buku" },
+        "localUri": { "type": "string", "description": "URI SAF dokumen lokal di perangkat (opsional)" },
+        "fileName": { "type": "string", "description": "Nama file asli di perangkat (opsional)" },
+        "fileSizeBytes": { "type": "integer", "description": "Ukuran file dalam byte" },
+        "totalPages": { "type": "integer", "description": "Total halaman atau bagian bacaan" },
+        "currentPage": { "type": "integer", "description": "Halaman atau bagian saat ini" },
+        "progressPercent": { "type": "number", "description": "Persentase progres membaca 0-100" },
+        "currentChapter": { "type": "integer", "description": "Indeks bab aktif" },
+        "chapterTitle": { "type": "string", "description": "Judul bab terakhir yang dibaca (opsional)" },
+        "favorite": { "type": "boolean", "description": "Penanda buku favorit" },
+        "bundledKey": { "type": "string", "description": "Kunci koleksi klasik bawaan Noctis jika ada (opsional)" },
+        "lastDevice": { "type": "string", "description": "Nama perangkat terakhir yang membaca (opsional)" },
+        "readingStatus": { "type": "string", "enum": ["READING", "FINISHED", "WANT_TO_READ"], "description": "Status membaca buku" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp saat ditambahkan (FieldValue.serverTimestamp())" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp pembaruan terakhir (FieldValue.serverTimestamp())" },
+        "lastReadAt": { "type": "string", "format": "date-time", "description": "Server timestamp saat terakhir dibaca (opsional)" }
+      },
+      "required": ["title", "author", "format", "category", "coverKey", "fileSizeBytes", "totalPages", "currentPage", "progressPercent", "currentChapter", "favorite", "readingStatus", "createdAt", "updatedAt"]
+    },
+    "AnnotationRecord": {
+      "title": "AnnotationRecord",
+      "description": "Sorotan manual dan anotasi otomatis berbasis AI untuk kutipan buku.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string", "description": "ID dokumen buku terkait" },
+        "bookTitle": { "type": "string", "description": "Judul buku terkait" },
+        "chapterTitle": { "type": "string", "description": "Judul bab kutipan (opsional)" },
+        "pageNumber": { "type": "integer", "description": "Nomor halaman atau bagian" },
+        "excerpt": { "type": "string", "description": "Teks kutipan yang dianotasi" },
+        "note": { "type": "string", "description": "Catatan pengguna atau wawasan AI" },
+        "category": { "type": "string", "enum": ["AI_INSIGHT", "AI_SUMMARY", "HIGHLIGHT", "VOCABULARY", "QUESTION"], "description": "Jenis anotasi" },
+        "highlightColor": { "type": "string", "enum": ["GOLD", "EMERALD", "AMBER", "SAPPHIRE", "ROSE"], "description": "Warna sorotan" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp pembuatan" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp pembaruan" }
+      },
+      "required": ["bookId", "bookTitle", "pageNumber", "excerpt", "note", "category", "highlightColor", "createdAt", "updatedAt"]
+    },
+    "ReadingSession": {
+      "title": "ReadingSession",
+      "description": "Catatan sesi membaca aktual untuk statistik dan grafik membaca.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string", "description": "ID buku yang dibaca" },
+        "bookTitle": { "type": "string", "description": "Judul buku" },
+        "category": { "type": "string", "description": "Kategori buku" },
+        "dateKey": { "type": "string", "description": "Tanggal YYYY-MM-DD" },
+        "durationSeconds": { "type": "integer", "description": "Durasi membaca dalam detik" },
+        "pagesRead": { "type": "integer", "description": "Jumlah halaman yang dibaca" },
+        "wordsRead": { "type": "integer", "description": "Perkiraan kata yang dibaca" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp pembuatan" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp pembaruan" }
+      },
+      "required": ["bookId", "bookTitle", "category", "dateKey", "durationSeconds", "pagesRead", "wordsRead", "createdAt", "updatedAt"]
+    },
+    "ScannedFolder": {
+      "title": "ScannedFolder",
+      "description": "Daftar folder perangkat SAF yang dipindai otomatis oleh pengguna.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string", "description": "Nama folder" },
+        "treeUri": { "type": "string", "description": "URI persisten SAF OpenDocumentTree" },
+        "bookCount": { "type": "integer", "description": "Jumlah buku ePub/PDF yang ditemukan" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp pembuatan" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp pemindaian terakhir" }
+      },
+      "required": ["displayName", "treeUri", "bookCount", "createdAt", "updatedAt"]
+    },
+    "ReaderPreferences": {
+      "title": "ReaderPreferences",
+      "description": "Preferensi tampilan bacaan dan TTS yang disinkronkan lintas perangkat.",
+      "type": "object",
+      "properties": {
+        "themeMode": { "type": "string", "enum": ["OBSIDIAN", "SEPIA", "DUSK", "PAPER"] },
+        "fontFamily": { "type": "string", "enum": ["LORA", "PLAYFAIR", "JAKARTA"] },
+        "fontSizeSp": { "type": "number" },
+        "lineHeightMultiplier": { "type": "number" },
+        "marginDp": { "type": "number" },
+        "warmthLevel": { "type": "number" },
+        "brightness": { "type": "number" },
+        "dailyGoalMinutes": { "type": "integer" },
+        "ttsRate": { "type": "number" },
+        "ttsPitch": { "type": "number" },
+        "keepScreenOn": { "type": "boolean" },
+        "pdfNightInvert": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["themeMode", "fontFamily", "fontSizeSp", "lineHeightMultiplier", "marginDp", "warmthLevel", "brightness", "dailyGoalMinutes", "ttsRate", "ttsPitch", "keepScreenOn", "pdfNightInvert", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "BookRecord" },
+      "description": "Koleksi buku dan progres baca per pengguna."
+    },
+    "/users/{userId}/annotations/{annotationId}": {
+      "schema": { "$ref": "AnnotationRecord" },
+      "description": "Koleksi anotasi manual dan otomatis AI per pengguna."
+    },
+    "/users/{userId}/readingSessions/{sessionId}": {
+      "schema": { "$ref": "ReadingSession" },
+      "description": "Catatan sesi membaca aktual untuk analitik."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "ScannedFolder" },
+      "description": "Daftar folder SAF yang dipindai."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "ReaderPreferences" },
+      "description": "Preferensi pembaca tersinkronisasi cloud."
+    }
+  }
+}
