@@ -12,12 +12,12 @@
     <string name="sync_status_syncing">Menyinkronkan</string>
     <string name="continue_reading">Lanjutkan Membaca</string>
     <string name="scan_folder_title">Pindai Folder Otomatis</string>
-    <string name="scan_folder_subtitle">Temukan seluruh buku ePub dan PDF langsung dari folder perangkat Anda.</string>
+    <string name="scan_folder_subtitle">Temukan buku ePub, PDF, TXT, MD, HTML, dan FB2 langsung dari folder perangkat Anda.</string>
     <string name="import_books_button">Impor File</string>
     <string name="ai_annotate_button">Anotasi AI</string>
     <string name="tts_play_label">Dengarkan</string>
     <string name="empty_library_title">Rak Anda Masih Kosong</string>
-    <string name="empty_library_desc">Pindai folder perangkat atau impor file ePub dan PDF untuk mulai membangun perpustakaan pribadi Anda.</string>
+    <string name="empty_library_desc">Pindai folder perangkat atau impor file ePub, PDF, TXT, MD, HTML, atau FB2 untuk mulai membangun perpustakaan pribadi Anda.</string>
     <string name="empty_stats_desc">Mulai membaca untuk mengisi grafik statistik dan rekam jejak harian Anda.</string>
     <string name="empty_annotations_desc">Sorot paragraf di dalam pembaca atau gunakan Anotasi AI untuk menyimpan wawasan penting.</string>
     <string name="sign_out_label">Keluar Akun</string>

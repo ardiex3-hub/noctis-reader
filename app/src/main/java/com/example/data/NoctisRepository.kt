@@ -71,10 +71,11 @@ class NoctisRepository(private val db: FirebaseFirestore) {
                     snapshot.toObjects(
                         BookRecord::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedWith(
-                        compareByDescending<BookRecord> { it.lastReadAt?.toDate()?.time ?: 0L }
-                            .thenByDescending { it.updatedAt?.toDate()?.time ?: 0L }
-                    )
+                    ).filter { it.bundledKey.isBlank() && !it.id.startsWith("bundled_") }
+                        .sortedWith(
+                            compareByDescending<BookRecord> { it.lastReadAt?.toDate()?.time ?: 0L }
+                                .thenByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+                        )
                 }
                 .handleFirestoreErrors(uid, OperationType.LIST, path)
         )
@@ -145,46 +146,24 @@ class NoctisRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    suspend fun seedBundledBooksIfEmpty(): Result<Unit> {
+    suspend fun removeBundledBooksIfPresent(): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/books"
         return try {
             val uid = requireUserId()
             val colRef = db.collection("users").document(uid).collection("books")
-            val existing = colRef.limit(1).get().await()
-            if (!existing.isEmpty) return Result.success(Unit)
-
-            val batch = db.batch()
-            BundledLibrary.seeds.forEachIndexed { idx, seed ->
-                val docId = "bundled_${seed.key}"
-                val docRef = colRef.document(docId)
-                docPath = docRef.path
-                val payload = mapOf(
-                    "title" to seed.title.take(200),
-                    "author" to seed.author.take(120),
-                    "format" to BookFormat.CLASSIC.name,
-                    "category" to seed.category.take(60),
-                    "coverKey" to seed.coverKey.take(60),
-                    "fileSizeBytes" to seed.estimatedBytes,
-                    "totalPages" to seed.totalParagraphs.coerceAtLeast(1),
-                    "currentPage" to 0,
-                    "progressPercent" to 0.0,
-                    "currentChapter" to 0,
-                    "chapterTitle" to (seed.chapters.firstOrNull()?.title?.take(200) ?: ""),
-                    "favorite" to (idx == 0),
-                    "bundledKey" to seed.key.take(80),
-                    "lastDevice" to currentDeviceLabel(),
-                    "readingStatus" to if (idx == 0) ReadingStatus.READING.name else ReadingStatus.WANT_TO_READ.name,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                batch.set(docRef, payload)
+            val snapshot = colRef.get().await()
+            val bundledDocs = snapshot.documents.filter { doc ->
+                doc.id.startsWith("bundled_") || !doc.getString("bundledKey").isNullOrBlank()
             }
+            if (bundledDocs.isEmpty()) return Result.success(Unit)
+            val batch = db.batch()
+            bundledDocs.forEach { batch.delete(it.reference) }
             batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docPath)
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }
@@ -207,7 +186,6 @@ class NoctisRepository(private val db: FirebaseFirestore) {
                     "localUri" to book.localUri.take(1000),
                     "fileName" to book.fileName.take(255),
                     "fileSizeBytes" to book.fileSizeBytes.coerceAtLeast(0L),
-                    "totalPages" to book.totalPages.coerceIn(1, 50000),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 docRef.update(updateMap).await()
@@ -255,13 +233,13 @@ class NoctisRepository(private val db: FirebaseFirestore) {
             val uid = requireUserId()
             require(bookId.isNotBlank())
             val safeTotal = totalPages.coerceIn(1, 50000)
-            val safePage = currentPage.coerceIn(0, safeTotal)
-            val percent = ((safePage.toDouble() / safeTotal.toDouble()) * 100.0).coerceIn(0.0, 100.0)
-            val status = when {
-                percent >= 98.0 -> ReadingStatus.FINISHED.name
-                safePage > 0 -> ReadingStatus.READING.name
-                else -> ReadingStatus.READING.name
+            val safePage = currentPage.coerceIn(0, (safeTotal - 1).coerceAtLeast(0))
+            val percent = if (safeTotal <= 1) {
+                100.0
+            } else {
+                ((safePage.toDouble() / (safeTotal - 1).toDouble()) * 100.0).coerceIn(0.0, 100.0)
             }
+            val status = if (percent >= 98.0) ReadingStatus.FINISHED.name else ReadingStatus.READING.name
             val docRef = db.collection("users").document(uid).collection("books").document(bookId)
             docPath = docRef.path
             docRef.update(

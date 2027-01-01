@@ -75,6 +75,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.DataUiState
+import com.example.data.RefreshRateMode
 import com.example.data.configureAppCheck
 import com.example.data.signOutUser
 import com.example.ui.NoctisViewModel
@@ -96,6 +97,7 @@ import com.example.ui.theme.WarmIvory
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class NoctisTab(
@@ -114,6 +116,7 @@ private enum class NoctisTab(
 class MainActivity : ComponentActivity() {
 
     private var activeRefreshRateHz: Int = 60
+    private var supportedRefreshRatesHz: List<Int> = listOf(60)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,8 +124,9 @@ class MainActivity : ComponentActivity() {
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
 
-        // STEP 2: Request highest supported refresh rate (up to 120Hz+) for ultra-smooth 3D animations
-        activeRefreshRateHz = enableHighRefreshRate()
+        // STEP 2: Detect display modes & default to adaptive high refresh rate (prefers 120Hz, adapts to 90Hz)
+        supportedRefreshRatesHz = querySupportedRefreshRates()
+        activeRefreshRateHz = applyRefreshRateMode(RefreshRateMode.AUTO)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb()),
@@ -132,31 +136,76 @@ class MainActivity : ComponentActivity() {
         setContent {
             NoctisTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = ObsidianBlack) {
-                    NoctisRoot(refreshRateHz = activeRefreshRateHz)
+                    NoctisRoot(
+                        initialRefreshRateHz = activeRefreshRateHz,
+                        supportedRefreshRatesHz = supportedRefreshRatesHz,
+                        onApplyRefreshRateMode = { mode -> applyRefreshRateMode(mode) }
+                    )
                 }
             }
         }
     }
 
-    private fun enableHighRefreshRate(): Int {
+    private fun querySupportedRefreshRates(): List<Int> {
         return try {
             val displayManager = getSystemService(DisplayManager::class.java)
-            val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 60
+            val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return listOf(60)
             val currentMode = display.mode
-            val bestMode = display.supportedModes
+            display.supportedModes
                 .filter {
                     it.physicalWidth == currentMode.physicalWidth &&
                         it.physicalHeight == currentMode.physicalHeight
                 }
-                .maxByOrNull { it.refreshRate }
-                ?: currentMode
+                .map { it.refreshRate.roundToInt().coerceAtLeast(60) }
+                .distinct()
+                .sorted()
+                .ifEmpty { listOf(currentMode.refreshRate.roundToInt().coerceAtLeast(60)) }
+        } catch (_: Exception) {
+            listOf(60)
+        }
+    }
+
+    private fun applyRefreshRateMode(mode: RefreshRateMode): Int {
+        return try {
+            val displayManager = getSystemService(DisplayManager::class.java)
+            val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 60
+            val currentMode = display.mode
+            val matchingModes = display.supportedModes.filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }.ifEmpty { listOf(currentMode) }
+
+            val targetMode = when (mode) {
+                RefreshRateMode.AUTO -> {
+                    // Automatically prefer 120Hz; adaptively select 90Hz if available; else highest native rate
+                    matchingModes.filter { it.refreshRate >= 110f }.minByOrNull { abs(it.refreshRate - 120f) }
+                        ?: matchingModes.filter { it.refreshRate >= 85f }.minByOrNull { abs(it.refreshRate - 90f) }
+                        ?: matchingModes.maxByOrNull { it.refreshRate }
+                        ?: currentMode
+                }
+                RefreshRateMode.HZ_120 -> {
+                    matchingModes.filter { it.refreshRate >= 110f }.minByOrNull { abs(it.refreshRate - 120f) }
+                        ?: matchingModes.filter { it.refreshRate >= 85f }.minByOrNull { abs(it.refreshRate - 90f) }
+                        ?: matchingModes.maxByOrNull { it.refreshRate }
+                        ?: currentMode
+                }
+                RefreshRateMode.HZ_90 -> {
+                    matchingModes.minByOrNull { abs(it.refreshRate - 90f) } ?: currentMode
+                }
+                RefreshRateMode.HZ_60 -> {
+                    matchingModes.minByOrNull { abs(it.refreshRate - 60f) } ?: currentMode
+                }
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 val attrs = window.attributes
-                attrs.preferredDisplayModeId = bestMode.modeId
+                attrs.preferredDisplayModeId = targetMode.modeId
+                attrs.preferredRefreshRate = targetMode.refreshRate
                 window.attributes = attrs
             }
-            bestMode.refreshRate.roundToInt().coerceAtLeast(60)
+            val resolvedHz = targetMode.refreshRate.roundToInt().coerceAtLeast(60)
+            activeRefreshRateHz = resolvedHz
+            resolvedHz
         } catch (_: Exception) {
             60
         }
@@ -164,7 +213,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun NoctisRoot(refreshRateHz: Int) {
+private fun NoctisRoot(
+    initialRefreshRateHz: Int,
+    supportedRefreshRatesHz: List<Int>,
+    onApplyRefreshRateMode: (RefreshRateMode) -> Int
+) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     DisposableEffect(Unit) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -191,7 +244,9 @@ private fun NoctisRoot(refreshRateHz: Int) {
                 viewModel = vm,
                 userName = user.displayName ?: "Pembaca",
                 userEmail = user.email ?: "",
-                refreshRateHz = refreshRateHz
+                initialRefreshRateHz = initialRefreshRateHz,
+                supportedRefreshRatesHz = supportedRefreshRatesHz,
+                onApplyRefreshRateMode = onApplyRefreshRateMode
             )
         }
     }
@@ -202,7 +257,9 @@ private fun MainAppShell(
     viewModel: NoctisViewModel,
     userName: String,
     userEmail: String,
-    refreshRateHz: Int
+    initialRefreshRateHz: Int,
+    supportedRefreshRatesHz: List<Int>,
+    onApplyRefreshRateMode: (RefreshRateMode) -> Int
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -226,7 +283,17 @@ private fun MainAppShell(
     val isSyncingNow by viewModel.isSyncingNow.collectAsStateWithLifecycle()
 
     val books = (booksState as? DataUiState.Success)?.data.orEmpty()
+    val allAnnotations = (annotationsState as? DataUiState.Success)?.data.orEmpty()
     val folders = (foldersState as? DataUiState.Success)?.data.orEmpty()
+    val customApiKey by viewModel.customApiKeyState.collectAsStateWithLifecycle()
+    val apiKeyTestStatus by viewModel.apiKeyTestStatus.collectAsStateWithLifecycle()
+    val isTestingApiKey by viewModel.isTestingApiKey.collectAsStateWithLifecycle()
+    val refreshRateMode by viewModel.refreshRateModeState.collectAsStateWithLifecycle()
+    var activeRefreshRateHz by remember { mutableStateOf(initialRefreshRateHz) }
+
+    LaunchedEffect(refreshRateMode) {
+        activeRefreshRateHz = onApplyRefreshRateMode(refreshRateMode)
+    }
 
     LaunchedEffect(syncMessage) {
         val msg = syncMessage
@@ -255,14 +322,20 @@ private fun MainAppShell(
 
     val openBook = activeBook
     if (openBook != null) {
+        val currentBookAnnotations = remember(allAnnotations, openBook.id) {
+            allAnnotations.filter { it.bookId == openBook.id }
+        }
         ReaderScreen(
             book = openBook,
             content = activeBookContent,
             isLoading = isContentLoading,
+            bookAnnotations = currentBookAnnotations,
             preferences = preferences,
             ttsState = ttsState,
             aiState = aiState,
             onClose = { viewModel.closeBook() },
+            onRetryLoad = { viewModel.openBook(openBook, false) },
+            onOpenApiKeySettings = { activeTab = NoctisTab.SETTINGS },
             onPositionChanged = { page, total, chapter, title ->
                 viewModel.onReadingPositionChanged(openBook, page, total, chapter, title)
             },
@@ -392,7 +465,6 @@ private fun MainAppShell(
                                 userName = userName,
                                 booksState = booksState,
                                 isSyncing = isSyncingNow || scanStatus.isScanning,
-                                refreshRateHz = refreshRateHz,
                                 onManualSync = { viewModel.triggerManualSync() },
                                 onScanFolderClick = { folderPickerLauncher.launch(null) },
                                 onOpenBook = { book, autoTts -> viewModel.openBook(book, autoTts) },
@@ -408,7 +480,15 @@ private fun MainAppShell(
                                 onScanFolderClick = { folderPickerLauncher.launch(null) },
                                 onImportFilesClick = {
                                     documentPickerLauncher.launch(
-                                        arrayOf("application/epub+zip", "application/pdf")
+                                        arrayOf(
+                                            "application/epub+zip",
+                                            "application/pdf",
+                                            "text/plain",
+                                            "text/html",
+                                            "text/markdown",
+                                            "application/octet-stream",
+                                            "*/*"
+                                        )
                                     )
                                 },
                                 onRescanFolder = { viewModel.rescanSavedFolder(it) },
@@ -420,6 +500,7 @@ private fun MainAppShell(
                                 annotationsState = annotationsState,
                                 books = books,
                                 aiState = aiState,
+                                hasCustomApiKey = customApiKey.isNotBlank(),
                                 onGenerateAiAnnotation = { bt, ct, ex -> viewModel.generateAiAnnotation(bt, ct, ex) },
                                 onSaveAiAnnotation = { bookId, bt, ex, note, cat, col ->
                                     viewModel.saveManualHighlight(bookId, bt, "", 0, ex, note, cat, col)
@@ -428,7 +509,8 @@ private fun MainAppShell(
                                 onDeleteAnnotation = { viewModel.deleteAnnotation(it) },
                                 onJumpToBook = { id ->
                                     books.firstOrNull { it.id == id }?.let { viewModel.openBook(it, false) }
-                                }
+                                },
+                                onOpenApiKeySettings = { activeTab = NoctisTab.SETTINGS }
                             )
                             NoctisTab.STATS -> StatsScreen(
                                 books = books,
@@ -441,9 +523,17 @@ private fun MainAppShell(
                             NoctisTab.SETTINGS -> SettingsScreen(
                                 userName = userName,
                                 userEmail = userEmail,
-                                refreshRateHz = refreshRateHz,
+                                activeRefreshRateHz = activeRefreshRateHz,
+                                supportedRefreshRatesHz = supportedRefreshRatesHz,
+                                selectedRefreshRateMode = refreshRateMode,
+                                onSelectRefreshRateMode = { mode -> viewModel.setRefreshRateMode(mode) },
                                 preferences = preferences,
                                 folders = folders,
+                                savedGeminiApiKey = customApiKey,
+                                apiKeyTestStatus = apiKeyTestStatus,
+                                isTestingApiKey = isTestingApiKey,
+                                onSaveGeminiApiKey = { key -> viewModel.saveCustomGeminiApiKey(key) },
+                                onTestGeminiApiKey = { key -> viewModel.testCustomGeminiApiKey(key) },
                                 onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
                                 onManualSync = { viewModel.triggerManualSync() },
                                 onScanFolderClick = { folderPickerLauncher.launch(null) },

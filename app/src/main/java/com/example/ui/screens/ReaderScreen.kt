@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import android.app.Activity
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.WindowManager
@@ -13,7 +12,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,33 +22,41 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Summarize
@@ -62,12 +71,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -78,10 +90,15 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -89,8 +106,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -98,6 +117,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AnnotationCategory
+import com.example.data.AnnotationRecord
 import com.example.data.BookEngine
 import com.example.data.BookRecord
 import com.example.data.HighlightColorKey
@@ -108,19 +128,25 @@ import com.example.data.ReaderThemeMode
 import com.example.data.TtsUiState
 import com.example.data.findActivity
 import com.example.ui.AiUiState
+import com.example.ui.components.highlightColorForKey
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.DuskReaderPalette
 import com.example.ui.theme.LoraFontFamily
+import com.example.ui.theme.MutedParchment
 import com.example.ui.theme.ObsidianBlack
 import com.example.ui.theme.ObsidianReaderPalette
 import com.example.ui.theme.PlayfairDisplayFontFamily
 import com.example.ui.theme.PlusJakartaSansFontFamily
 import com.example.ui.theme.SepiaReaderPalette
 import com.example.ui.theme.SoftPaperReaderPalette
+import com.example.ui.theme.SubtleTaupe
 import com.example.ui.theme.WarmGoldBright
 import com.example.ui.theme.WarmIvory
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private data class FlatParagraph(
@@ -137,10 +163,13 @@ fun ReaderScreen(
     book: BookRecord,
     content: ParsedBookContent?,
     isLoading: Boolean,
+    bookAnnotations: List<AnnotationRecord>,
     preferences: ReaderPreferences,
     ttsState: TtsUiState,
     aiState: AiUiState,
     onClose: () -> Unit,
+    onRetryLoad: () -> Unit,
+    onOpenApiKeySettings: () -> Unit,
     onPositionChanged: (Int, Int, Int, String) -> Unit,
     onUpdatePreferences: ((ReaderPreferences) -> ReaderPreferences) -> Unit,
     onTtsToggle: () -> Unit,
@@ -158,6 +187,8 @@ fun ReaderScreen(
     BackHandler(onBack = onClose)
 
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val activity = remember(context) { context.findActivity() }
     DisposableEffect(preferences.keepScreenOn, activity) {
         if (preferences.keepScreenOn) {
@@ -183,18 +214,29 @@ fun ReaderScreen(
     var showControls by remember { mutableStateOf(true) }
     var showTypographySheet by remember { mutableStateOf(false) }
     var showTtsBar by remember { mutableStateOf(ttsState.isPlaying) }
-    var showAiSheet by remember { mutableStateOf(false) }
+    var showPassageToolSheet by remember { mutableStateOf(false) }
     var autoScrollEnabled by remember { mutableStateOf(false) }
     var selectedExcerpt by remember { mutableStateOf("") }
     var selectedChapterTitle by remember { mutableStateOf(book.chapterTitle) }
     var selectedParagraphIndex by remember { mutableIntStateOf(book.currentPage) }
+    var selectedHighlightColor by remember { mutableStateOf(HighlightColorKey.GOLD) }
+    var manualNoteInput by remember { mutableStateOf("") }
+    var copiedFeedback by remember { mutableStateOf(false) }
+    var lastAiQueryExcerpt by remember { mutableStateOf("") }
+
+    // Map saved annotations by paragraph index only when excerpt actually belongs to a paragraph
+    val annotationsByParagraph = remember(bookAnnotations) {
+        bookAnnotations
+            .filter { it.excerpt.isNotBlank() }
+            .groupBy { it.pageNumber }
+    }
 
     LaunchedEffect(ttsState.isPlaying) {
         if (ttsState.isPlaying) showTtsBar = true
     }
 
     val flatItems = remember(content) {
-        if (content == null || content.isPdf) emptyList()
+        if (content == null || content.isPdf || content.isError) emptyList()
         else buildList {
             var idx = 0
             content.chapters.forEach { chapter ->
@@ -223,13 +265,16 @@ fun ReaderScreen(
         }
     }
 
-    // Smooth 120Hz Auto-Scroll
-    LaunchedEffect(autoScrollEnabled) {
-        while (autoScrollEnabled) {
-            listState.animateScrollToItem(
-                index = (listState.firstVisibleItemIndex + 1).coerceAtMost((flatItems.size - 1).coerceAtLeast(0))
-            )
-            delay(5500L)
+    // Smooth auto-scroll that automatically stops at the end of the book
+    LaunchedEffect(autoScrollEnabled, flatItems.size) {
+        while (autoScrollEnabled && flatItems.isNotEmpty()) {
+            val currentIdx = listState.firstVisibleItemIndex
+            if (currentIdx >= flatItems.lastIndex) {
+                autoScrollEnabled = false
+                break
+            }
+            listState.animateScrollToItem((currentIdx + 1).coerceAtMost(flatItems.lastIndex))
+            delay(5000L)
         }
     }
 
@@ -240,31 +285,69 @@ fun ReaderScreen(
         }
     }
 
-    // Sync reading position to cloud
-    val currentVisibleIndex by remember {
-        derivedStateOf { listState.firstVisibleItemIndex }
+    // Zero-jank progress tracking using snapshotFlow + debounce
+    val currentVisibleIndex by remember { derivedStateOf { listState.firstVisibleItemIndex } }
+    val textProgressPercent by remember(flatItems.size) {
+        derivedStateOf {
+            if (flatItems.isEmpty()) 0
+            else (((currentVisibleIndex.toFloat() / (flatItems.size - 1).coerceAtLeast(1).toFloat()) * 100f).roundToInt()).coerceIn(0, 100)
+        }
     }
-    LaunchedEffect(currentVisibleIndex, flatItems.size) {
+    LaunchedEffect(book.id, flatItems.size, didInitialScroll) {
         if (flatItems.isNotEmpty() && didInitialScroll) {
-            val safeIdx = currentVisibleIndex.coerceIn(0, flatItems.lastIndex)
-            val item = flatItems[safeIdx]
-            onPositionChanged(safeIdx, flatItems.size, item.chapterIndex, item.chapterTitle)
+            snapshotFlow { listState.firstVisibleItemIndex }
+                .distinctUntilChanged()
+                .debounce(500L)
+                .collect { idx ->
+                    val safeIdx = idx.coerceIn(0, flatItems.lastIndex)
+                    val item = flatItems[safeIdx]
+                    onPositionChanged(safeIdx, flatItems.size, item.chapterIndex, item.chapterTitle)
+                }
         }
     }
 
-    // PDF state
-    var pdfPageIndex by remember(book.id) { mutableIntStateOf(book.currentPage.coerceAtLeast(0)) }
-    var pdfBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    // PDF Smooth Vertical Scroll State
+    val pdfListState = rememberLazyListState()
     var pdfZoom by remember { mutableFloatStateOf(1f) }
-    var pdfOffsetX by remember { mutableFloatStateOf(0f) }
-    var pdfOffsetY by remember { mutableFloatStateOf(0f) }
+    var pdfPanX by remember { mutableFloatStateOf(0f) }
+    var pdfSliderDraft by remember(book.id) { mutableStateOf<Float?>(null) }
+    var didInitialPdfScroll by remember(book.id, content?.pdfPageCount) { mutableStateOf(false) }
 
-    LaunchedEffect(content?.isPdf, pdfPageIndex, book.localUri) {
-        if (content?.isPdf == true && book.localUri.isNotBlank()) {
-            val safePage = pdfPageIndex.coerceIn(0, (content.pdfPageCount - 1).coerceAtLeast(0))
-            pdfBitmap = BookEngine.renderPdfPageBitmap(context, Uri.parse(book.localUri), safePage)
-            onPositionChanged(safePage, content.pdfPageCount.coerceAtLeast(1), safePage, "Halaman ${safePage + 1}")
+    LaunchedEffect(content?.isPdf, content?.pdfPageCount, book.id) {
+        if (content?.isPdf == true && content.pdfPageCount > 0 && !didInitialPdfScroll) {
+            val target = book.currentPage.coerceIn(0, content.pdfPageCount - 1)
+            pdfListState.scrollToItem(target)
+            didInitialPdfScroll = true
         }
+    }
+
+    val currentPdfPage by remember { derivedStateOf { pdfListState.firstVisibleItemIndex } }
+    LaunchedEffect(book.id, content?.isPdf, content?.pdfPageCount, didInitialPdfScroll) {
+        if (content?.isPdf == true && (content.pdfPageCount) > 0 && didInitialPdfScroll) {
+            snapshotFlow { pdfListState.firstVisibleItemIndex }
+                .distinctUntilChanged()
+                .debounce(500L)
+                .collect { idx ->
+                    val safeIdx = idx.coerceIn(0, (content.pdfPageCount - 1).coerceAtLeast(0))
+                    onPositionChanged(safeIdx, content.pdfPageCount, safeIdx, "Halaman ${safeIdx + 1}")
+                }
+        }
+    }
+
+    val openPassageTool: (FlatParagraph) -> Unit = { para ->
+        selectedExcerpt = para.text
+        lastAiQueryExcerpt = para.text
+        selectedChapterTitle = para.chapterTitle
+        selectedParagraphIndex = para.globalIndex
+        manualNoteInput = ""
+        copiedFeedback = false
+        val matchingAnn = annotationsByParagraph[para.globalIndex]?.firstOrNull { ann ->
+            val probe = ann.excerpt.trim().take(24)
+            probe.isNotEmpty() && para.text.contains(probe, ignoreCase = true)
+        }
+        selectedHighlightColor = matchingAnn?.parsedColor ?: HighlightColorKey.GOLD
+        onResetAiState()
+        showPassageToolSheet = true
     }
 
     Box(
@@ -272,136 +355,266 @@ fun ReaderScreen(
             .fillMaxSize()
             .background(palette.background)
     ) {
-        if (isLoading || content == null) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp)
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        text = "Menyiapkan ruang baca…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textSecondary
-                    )
+        when {
+            isLoading || content == null -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp)
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            text = "Membuka \"${book.title}\"…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 32.dp)
+                        )
+                    }
                 }
             }
-        } else if (content.isPdf) {
-            // Real PDF Viewer with night-mode inversion & pinch-to-zoom
-            val invertMatrix = remember {
-                ColorMatrix(
-                    floatArrayOf(
-                        -0.92f, 0f, 0f, 0f, 232f,
-                        0f, -0.90f, 0f, 0f, 224f,
-                        0f, 0f, -0.84f, 0f, 208f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (pdfZoom * zoom).coerceIn(1f, 3.5f)
-                            pdfZoom = newScale
-                            if (newScale > 1f) {
-                                pdfOffsetX += pan.x
-                                pdfOffsetY += pan.y
-                            } else {
-                                pdfOffsetX = 0f
-                                pdfOffsetY = 0f
+
+            content.isError -> {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = palette.surface,
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(0.8.dp, CrimsonError.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 420.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Gagal Membuka Buku",
+                                fontFamily = PlayfairDisplayFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 20.sp,
+                                color = WarmIvory
+                            )
+                            Text(
+                                text = content.errorMessage.ifBlank { "Format belum didukung atau berkas tidak dapat diakses." },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedParchment,
+                                textAlign = TextAlign.Center
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = onClose,
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(0.8.dp, palette.divider)
+                                ) {
+                                    Text("Kembali", color = palette.textPrimary)
+                                }
+                                Button(
+                                    onClick = onRetryLoad,
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack)
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Coba Lagi")
+                                }
                             }
                         }
                     }
-                    .clickable { showControls = !showControls },
-                contentAlignment = Alignment.Center
-            ) {
-                val bmp = pdfBitmap
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Halaman PDF ${pdfPageIndex + 1}",
-                        contentScale = ContentScale.Fit,
-                        colorFilter = if (preferences.pdfNightInvert) ColorFilter.colorMatrix(invertMatrix) else null,
+                }
+            }
+
+            content.isPdf -> {
+                val invertMatrix = remember {
+                    ColorMatrix(
+                        floatArrayOf(
+                            -0.92f, 0f, 0f, 0f, 232f,
+                            0f, -0.90f, 0f, 0f, 224f,
+                            0f, 0f, -0.84f, 0f, 208f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                }
+                val pdfUri = remember(book.localUri) { Uri.parse(book.localUri) }
+                val aspectRatios = content.pdfAspectRatios
+
+                // Pinch-to-zoom without hijacking normal vertical scrolling!
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (pdfZoom > 1.05f) {
+                                        pdfZoom = 1f
+                                        pdfPanX = 0f
+                                    } else {
+                                        pdfZoom = 2f
+                                    }
+                                },
+                                onTap = { showControls = !showControls }
+                            )
+                        }
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    var currentEvent = awaitPointerEvent()
+                                    if (currentEvent.changes.count { it.pressed } >= 2) {
+                                        var prevDist = -1f
+                                        var prevMidX = 0f
+                                        do {
+                                            val pressed = currentEvent.changes.filter { it.pressed }
+                                            if (pressed.size >= 2) {
+                                                val p0 = pressed[0].position
+                                                val p1 = pressed[1].position
+                                                val dist = (p0 - p1).getDistance()
+                                                val midX = (p0.x + p1.x) / 2f
+                                                if (prevDist > 0f && dist > 0f) {
+                                                    val factor = dist / prevDist
+                                                    val newZoom = (pdfZoom * factor).coerceIn(1f, 3.2f)
+                                                    pdfZoom = newZoom
+                                                    if (newZoom <= 1.02f) {
+                                                        pdfPanX = 0f
+                                                    } else {
+                                                        val maxPan = (size.width * (newZoom - 1f)) / 2f
+                                                        pdfPanX = (pdfPanX + (midX - prevMidX)).coerceIn(-maxPan, maxPan)
+                                                    }
+                                                }
+                                                prevDist = dist
+                                                prevMidX = midX
+                                                pressed.forEach { it.consume() }
+                                            }
+                                            currentEvent = awaitPointerEvent()
+                                        } while (currentEvent.changes.count { it.pressed } >= 2)
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    LazyColumn(
+                        state = pdfListState,
+                        contentPadding = PaddingValues(top = 84.dp, bottom = 128.dp, start = 8.dp, end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 8.dp, vertical = 64.dp)
                             .graphicsLayer {
                                 scaleX = pdfZoom
                                 scaleY = pdfZoom
-                                translationX = pdfOffsetX
-                                translationY = pdfOffsetY
+                                translationX = pdfPanX
                             }
-                    )
-                } else {
-                    CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp)
+                    ) {
+                        items(
+                            count = content.pdfPageCount,
+                            key = { idx -> idx },
+                            contentType = { "pdf_page" }
+                        ) { pageIdx ->
+                            val aspect = aspectRatios.getOrElse(pageIdx) { 1.414f }
+                            PdfScrollablePageItem(
+                                uri = pdfUri,
+                                expectedSize = book.fileSizeBytes,
+                                pageIndex = pageIdx,
+                                totalPages = content.pdfPageCount,
+                                heightPerWidthRatio = aspect,
+                                invertColors = preferences.pdfNightInvert,
+                                invertMatrix = invertMatrix,
+                                accentColor = palette.accent
+                            )
+                        }
+                    }
                 }
             }
-        } else {
-            // Comfortable long-session ePub & Classic reader
-            LazyColumn(
-                state = listState,
-                contentPadding = PaddingValues(
-                    start = preferences.marginDp.dp,
-                    end = preferences.marginDp.dp,
-                    top = 92.dp,
-                    bottom = 148.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 720.dp)
-                    .align(Alignment.TopCenter)
-            ) {
-                itemsIndexed(flatItems, key = { _, item -> item.globalIndex }) { _, para ->
-                    val isTtsActive = ttsState.isPlaying && ttsState.currentIndex == para.globalIndex
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isTtsActive) palette.highlightFill else Color.Transparent)
-                            .clickable {
-                                if (showControls) {
-                                    showControls = false
-                                } else {
-                                    selectedExcerpt = para.text
-                                    selectedChapterTitle = para.chapterTitle
-                                    selectedParagraphIndex = para.globalIndex
-                                    onResetAiState()
-                                    showAiSheet = true
-                                }
-                            }
-                            .padding(horizontal = if (isTtsActive) 10.dp else 0.dp, vertical = if (isTtsActive) 6.dp else 0.dp)
-                    ) {
-                        if (para.isChapterStart) {
-                            Spacer(Modifier.height(14.dp))
-                            Text(
-                                text = para.chapterTitle,
-                                fontFamily = PlayfairDisplayFontFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = (preferences.fontSizeSp + 6).sp,
-                                lineHeight = ((preferences.fontSizeSp + 6) * 1.25).sp,
-                                color = palette.accent
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Box(
-                                modifier = Modifier
-                                    .width(48.dp)
-                                    .height(1.dp)
-                                    .background(palette.accent.copy(alpha = 0.55f))
-                            )
-                            Spacer(Modifier.height(14.dp))
+
+            else -> {
+                // Smooth 120Hz reflowable reader for ePub, TXT, MD, HTML, FB2
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(
+                        start = preferences.marginDp.dp,
+                        end = preferences.marginDp.dp,
+                        top = 92.dp,
+                        bottom = 148.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 740.dp)
+                        .align(Alignment.TopCenter)
+                ) {
+                    itemsIndexed(
+                        items = flatItems,
+                        key = { _, item -> item.globalIndex },
+                        contentType = { _, item -> if (item.isChapterStart) "chapter_start" else "para" }
+                    ) { _, para ->
+                        val isTtsActive = ttsState.isPlaying && ttsState.currentIndex == para.globalIndex
+                        val highlightKey = annotationsByParagraph[para.globalIndex]?.firstOrNull { ann ->
+                            val probe = ann.excerpt.trim().take(24)
+                            probe.isNotEmpty() && para.text.contains(probe, ignoreCase = true)
+                        }?.parsedColor
+                        val highlightColor = highlightKey?.let { highlightColorForKey(it) }
+                        val bgTint = when {
+                            isTtsActive -> palette.highlightFill
+                            highlightColor != null -> highlightColor.copy(alpha = 0.14f)
+                            else -> Color.Transparent
                         }
-                        Text(
-                            text = para.text,
-                            fontFamily = bodyFont,
-                            fontSize = preferences.fontSizeSp.sp,
-                            lineHeight = (preferences.fontSizeSp * preferences.lineHeightMultiplier).sp,
-                            color = palette.textPrimary,
-                            textAlign = TextAlign.Start
-                        )
+                        val barColor = when {
+                            isTtsActive -> palette.accent
+                            highlightColor != null -> highlightColor
+                            else -> null
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(bgTint)
+                                .drawBehind {
+                                    if (barColor != null) {
+                                        drawRect(
+                                            color = barColor,
+                                            topLeft = Offset(0f, 6f),
+                                            size = Size(6f, size.height - 12f)
+                                        )
+                                    }
+                                }
+                                .clickable { openPassageTool(para) }
+                                .padding(
+                                    start = if (barColor != null) 12.dp else 0.dp,
+                                    end = if (barColor != null) 8.dp else 0.dp,
+                                    top = if (barColor != null) 6.dp else 2.dp,
+                                    bottom = if (barColor != null) 6.dp else 2.dp
+                                )
+                        ) {
+                            if (para.isChapterStart) {
+                                Spacer(Modifier.height(14.dp))
+                                Text(
+                                    text = para.chapterTitle,
+                                    fontFamily = PlayfairDisplayFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = (preferences.fontSizeSp + 6).sp,
+                                    lineHeight = ((preferences.fontSizeSp + 6) * 1.25).sp,
+                                    color = palette.accent
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .width(48.dp)
+                                        .height(1.dp)
+                                        .background(palette.accent.copy(alpha = 0.55f))
+                                )
+                                Spacer(Modifier.height(14.dp))
+                            }
+                            Text(
+                                text = para.text,
+                                fontFamily = bodyFont,
+                                fontSize = preferences.fontSizeSp.sp,
+                                lineHeight = (preferences.fontSizeSp * preferences.lineHeightMultiplier).sp,
+                                color = palette.textPrimary,
+                                textAlign = TextAlign.Start
+                            )
+                        }
                     }
                 }
             }
@@ -426,6 +639,30 @@ fun ReaderScreen(
             )
         }
 
+        // Subtle floating button to bring back controls if hidden
+        if (!showControls && content != null && !content.isError) {
+            Surface(
+                onClick = { showControls = true },
+                color = palette.surface.copy(alpha = 0.85f),
+                shape = CircleShape,
+                border = BorderStroke(0.6.dp, palette.divider),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
+                    .size(48.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.FullscreenExit,
+                        contentDescription = "Tampilkan menu baca",
+                        tint = palette.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+
         // Top Reader Chrome
         AnimatedVisibility(
             visible = showControls,
@@ -442,7 +679,7 @@ fun ReaderScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = onClose, modifier = Modifier.testTag("reader_back_button")) {
@@ -450,18 +687,18 @@ fun ReaderScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = book.title,
+                            text = content?.title?.ifBlank { book.title } ?: book.title,
                             fontFamily = PlayfairDisplayFontFamily,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
+                            fontSize = 15.5.sp,
                             color = palette.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val progressLabel = if (content?.isPdf == true) {
-                            "Halaman ${pdfPageIndex + 1} / ${content.pdfPageCount}"
-                        } else {
-                            "${book.progressPercent.roundToInt()}% · ${book.chapterTitle.ifBlank { book.author }}"
+                        val progressLabel = when {
+                            content?.isPdf == true -> "Hal. ${currentPdfPage + 1} / ${content.pdfPageCount} · geser ↓"
+                            flatItems.isNotEmpty() -> "$textProgressPercent% · ketuk paragraf untuk alat baca"
+                            else -> book.author
                         }
                         Text(
                             text = progressLabel,
@@ -477,22 +714,19 @@ fun ReaderScreen(
                         ) {
                             Icon(Icons.Rounded.Contrast, contentDescription = "Mode malam PDF", tint = if (preferences.pdfNightInvert) palette.accent else palette.textSecondary)
                         }
-                    } else {
+                    } else if (content != null && !content.isError) {
                         IconButton(
                             onClick = {
                                 val firstVisible = flatItems.getOrNull(currentVisibleIndex)
-                                if (firstVisible != null) {
-                                    selectedExcerpt = firstVisible.text
-                                    selectedChapterTitle = firstVisible.chapterTitle
-                                    selectedParagraphIndex = firstVisible.globalIndex
-                                    onResetAiState()
-                                    showAiSheet = true
-                                }
+                                if (firstVisible != null) openPassageTool(firstVisible)
                             },
                             modifier = Modifier.testTag("reader_ai_button")
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Anotasi AI", tint = palette.accent)
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Alat baca & AI", tint = palette.accent)
                         }
+                    }
+                    IconButton(onClick = { showControls = false }) {
+                        Icon(Icons.Rounded.Fullscreen, contentDescription = "Mode layar penuh", tint = palette.textSecondary)
                     }
                     IconButton(
                         onClick = { showTypographySheet = true },
@@ -506,7 +740,7 @@ fun ReaderScreen(
 
         // Bottom Reader Toolbar & TTS Player
         AnimatedVisibility(
-            visible = showControls || showTtsBar,
+            visible = (showControls || showTtsBar) && content != null && !content.isError,
             enter = fadeIn() + slideInVertically { it },
             exit = fadeOut() + slideOutVertically { it },
             modifier = Modifier.align(Alignment.BottomCenter)
@@ -623,24 +857,39 @@ fun ReaderScreen(
                         border = BorderStroke(0.7.dp, palette.divider),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                             if (content?.isPdf == true) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    IconButton(onClick = { if (pdfPageIndex > 0) pdfPageIndex-- }) {
+                                    IconButton(onClick = {
+                                        val target = (currentPdfPage - 1).coerceAtLeast(0)
+                                        scope.launch { pdfListState.scrollToItem(target) }
+                                    }) {
                                         Icon(Icons.Rounded.SkipPrevious, contentDescription = "Halaman sebelumnya", tint = palette.textPrimary)
                                     }
+                                    val maxPageIdx = (content.pdfPageCount - 1).coerceAtLeast(1)
+                                    val sliderValue = pdfSliderDraft ?: currentPdfPage.toFloat()
                                     Slider(
-                                        value = pdfPageIndex.toFloat(),
-                                        onValueChange = { pdfPageIndex = it.roundToInt() },
-                                        valueRange = 0f..(content.pdfPageCount - 1).coerceAtLeast(1).toFloat(),
+                                        value = sliderValue.coerceIn(0f, maxPageIdx.toFloat()),
+                                        onValueChange = { page -> pdfSliderDraft = page },
+                                        onValueChangeFinished = {
+                                            val target = (pdfSliderDraft ?: currentPdfPage.toFloat())
+                                                .roundToInt()
+                                                .coerceIn(0, (content.pdfPageCount - 1).coerceAtLeast(0))
+                                            pdfSliderDraft = null
+                                            scope.launch { pdfListState.scrollToItem(target) }
+                                        },
+                                        valueRange = 0f..maxPageIdx.toFloat(),
                                         colors = SliderDefaults.colors(thumbColor = palette.accent, activeTrackColor = palette.accent),
                                         modifier = Modifier.weight(1f)
                                     )
-                                    IconButton(onClick = { if (pdfPageIndex < content.pdfPageCount - 1) pdfPageIndex++ }) {
+                                    IconButton(onClick = {
+                                        val target = (currentPdfPage + 1).coerceAtMost((content.pdfPageCount - 1).coerceAtLeast(0))
+                                        scope.launch { pdfListState.scrollToItem(target) }
+                                    }) {
                                         Icon(Icons.Rounded.SkipNext, contentDescription = "Halaman berikutnya", tint = palette.textPrimary)
                                     }
                                 }
@@ -656,25 +905,12 @@ fun ReaderScreen(
                                     IconButton(
                                         onClick = {
                                             val cur = flatItems.getOrNull(currentVisibleIndex)
-                                            if (cur != null) {
-                                                onSaveAnnotation(
-                                                    book.id,
-                                                    book.title,
-                                                    cur.chapterTitle,
-                                                    cur.globalIndex,
-                                                    cur.text,
-                                                    "Ditandai dari ruang baca.",
-                                                    AnnotationCategory.HIGHLIGHT,
-                                                    HighlightColorKey.GOLD
-                                                )
-                                            }
+                                            if (cur != null) openPassageTool(cur)
                                         }
                                     ) {
-                                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Sorot cepat", tint = palette.textPrimary)
+                                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Sorot & alat kata", tint = palette.textPrimary)
                                     }
-                                    IconButton(
-                                        onClick = { autoScrollEnabled = !autoScrollEnabled }
-                                    ) {
+                                    IconButton(onClick = { autoScrollEnabled = !autoScrollEnabled }) {
                                         Icon(
                                             if (autoScrollEnabled) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                             contentDescription = "Gulir otomatis",
@@ -692,7 +928,7 @@ fun ReaderScreen(
                                                     .filter { it.chapterIndex == cur.chapterIndex }
                                                     .joinToString("\n\n") { it.text }
                                                 onResetAiState()
-                                                showAiSheet = true
+                                                showPassageToolSheet = true
                                                 onGenerateChapterSummary(book.title, cur.chapterTitle, chapterText)
                                             }
                                         }
@@ -747,7 +983,7 @@ fun ReaderScreen(
                                 color = p.background,
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(if (selected) 2.dp else 0.7.dp, if (selected) ChampagneGold else palette.divider),
-                                modifier = Modifier.weight(1f).height(46.dp)
+                                modifier = Modifier.weight(1f).height(48.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(mode.label, style = MaterialTheme.typography.labelSmall, color = p.textPrimary)
@@ -764,7 +1000,7 @@ fun ReaderScreen(
                                 color = if (selected) palette.accent.copy(alpha = 0.2f) else palette.background,
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(0.8.dp, if (selected) palette.accent else palette.divider),
-                                modifier = Modifier.weight(1f).height(42.dp)
+                                modifier = Modifier.weight(1f).height(48.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(f.label, style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
@@ -802,10 +1038,19 @@ fun ReaderScreen(
             }
         }
 
-        // AI Auto-Annotation Sheet
-        if (showAiSheet) {
+        // Complete Passage & Word Tool Sheet (Highlight, Copy, Word lookup, TTS, Manual Note, Gemini AI)
+        if (showPassageToolSheet) {
+            val wordTokens = remember(selectedExcerpt) {
+                selectedExcerpt
+                    .split(Regex("[\\s.,;:!?\"'()\\[\\]{}—–-]+"))
+                    .map { it.trim() }
+                    .filter { it.length >= 4 }
+                    .distinctBy { it.lowercase() }
+                    .take(18)
+            }
+
             ModalBottomSheet(
-                onDismissRequest = { showAiSheet = false },
+                onDismissRequest = { showPassageToolSheet = false },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                 containerColor = Color(0xFF141720),
                 contentColor = WarmIvory
@@ -813,78 +1058,203 @@ fun ReaderScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 22.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
                         .padding(bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = ChampagneGold)
-                        Text(
-                            text = "Anotasi Otomatis AI",
-                            fontFamily = PlayfairDisplayFontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 20.sp,
-                            color = WarmIvory
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = ChampagneGold)
+                            Text(
+                                text = "Alat Baca & Anotasi",
+                                fontFamily = PlayfairDisplayFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 20.sp,
+                                color = WarmIvory
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(selectedExcerpt))
+                                copiedFeedback = true
+                            },
+                            modifier = Modifier.testTag("reader_copy_excerpt_button")
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = "Salin kutipan", tint = ChampagneGold)
+                        }
                     }
 
+                    if (copiedFeedback) {
+                        Text("Kutipan disalin ke papan klip.", style = MaterialTheme.typography.labelSmall, color = ChampagneGold)
+                    }
+
+                    // Selectable quote box so user can highlight exact words!
                     if (selectedExcerpt.isNotBlank()) {
                         Surface(
                             color = ObsidianBlack.copy(alpha = 0.65f),
                             shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(0.6.dp, ChampagneGold.copy(alpha = 0.25f))
+                            border = BorderStroke(0.6.dp, highlightColorForKey(selectedHighlightColor).copy(alpha = 0.45f))
                         ) {
-                            Text(
-                                text = "“${selectedExcerpt.take(260)}${if (selectedExcerpt.length > 260) "…" else ""}”",
-                                fontFamily = LoraFontFamily,
-                                fontStyle = FontStyle.Italic,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = WarmIvory.copy(alpha = 0.9f),
-                                modifier = Modifier.padding(12.dp)
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = selectedExcerpt,
+                                    fontFamily = LoraFontFamily,
+                                    fontStyle = FontStyle.Italic,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = WarmIvory.copy(alpha = 0.94f),
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
                         }
                     }
 
+                    // Tappable word chips for instant lookup / meaning with AI
+                    if (wordTokens.isNotEmpty()) {
+                        Text(
+                            text = "Ketuk kata untuk cari arti / analisis:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedParchment
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(wordTokens) { word ->
+                                Surface(
+                                    onClick = {
+                                        lastAiQueryExcerpt = word
+                                        onGenerateAiAnnotation(book.title, selectedChapterTitle, word)
+                                    },
+                                    color = ObsidianBlack.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(0.6.dp, ChampagneGold.copy(alpha = 0.35f)),
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 14.dp)
+                                    ) {
+                                        Text(word, style = MaterialTheme.typography.labelSmall, color = WarmGoldBright)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5 Highlight Color Swatches
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Warna Sorotan", style = MaterialTheme.typography.labelMedium, color = MutedParchment)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HighlightColorKey.entries.forEach { key ->
+                                val c = highlightColorForKey(key)
+                                val isSel = key == selectedHighlightColor
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(c.copy(alpha = if (isSel) 1f else 0.55f))
+                                        .border(
+                                            width = if (isSel) 2.dp else 0.dp,
+                                            color = if (isSel) WarmIvory else Color.Transparent,
+                                            shape = CircleShape
+                                        )
+                                        .clickable { selectedHighlightColor = key }
+                                )
+                            }
+                        }
+                    }
+
+                    // Quick actions bar: TTS, Highlight, AI
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showTtsBar = true
+                                onTtsPlayFrom(selectedParagraphIndex.coerceIn(0, (flatItems.size - 1).coerceAtLeast(0)))
+                                showPassageToolSheet = false
+                            },
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.8.dp, ChampagneGold.copy(alpha = 0.5f)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Bacakan", color = WarmGoldBright, style = MaterialTheme.typography.labelMedium)
+                        }
+                        Button(
+                            onClick = {
+                                onSaveAnnotation(
+                                    book.id,
+                                    book.title,
+                                    selectedChapterTitle,
+                                    selectedParagraphIndex,
+                                    selectedExcerpt,
+                                    manualNoteInput.ifBlank { "Sorotan dari halaman baca." },
+                                    AnnotationCategory.HIGHLIGHT,
+                                    selectedHighlightColor
+                                )
+                                onResetAiState()
+                                showPassageToolSheet = false
+                            },
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Sorot", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    // Manual note field
+                    OutlinedTextField(
+                        value = manualNoteInput,
+                        onValueChange = { manualNoteInput = it },
+                        placeholder = { Text("Tulis catatan pribadi opsional…", color = SubtleTaupe) },
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ChampagneGold,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                            focusedTextColor = WarmIvory,
+                            unfocusedTextColor = WarmIvory
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    // AI Annotation section
                     when (aiState) {
                         is AiUiState.Idle -> {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(
-                                    onClick = { onGenerateAiAnnotation(book.title, selectedChapterTitle, selectedExcerpt) },
-                                    shape = RoundedCornerShape(50),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Analisis Kutipan")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        onSaveAnnotation(
-                                            book.id,
-                                            book.title,
-                                            selectedChapterTitle,
-                                            selectedParagraphIndex,
-                                            selectedExcerpt,
-                                            "Sorotan manual dari halaman baca.",
-                                            AnnotationCategory.HIGHLIGHT,
-                                            HighlightColorKey.GOLD
-                                        )
-                                        showAiSheet = false
-                                    },
-                                    shape = RoundedCornerShape(50),
-                                    border = BorderStroke(0.8.dp, ChampagneGold.copy(alpha = 0.5f))
-                                ) {
-                                    Text("Sorot Saja", color = WarmGoldBright)
-                                }
+                            Button(
+                                onClick = {
+                                    lastAiQueryExcerpt = selectedExcerpt
+                                    onGenerateAiAnnotation(book.title, selectedChapterTitle, selectedExcerpt)
+                                },
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232838), contentColor = WarmGoldBright),
+                                border = BorderStroke(0.8.dp, ChampagneGold.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Analisis Kutipan dengan Gemini AI")
                             }
                         }
                         is AiUiState.Loading -> {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.padding(vertical = 12.dp)
+                                modifier = Modifier.padding(vertical = 8.dp)
                             ) {
                                 CircularProgressIndicator(color = ChampagneGold, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
                                 Text("Meramu anotasi & wawasan cerdas…", color = WarmGoldBright, style = MaterialTheme.typography.bodyMedium)
@@ -894,7 +1264,18 @@ fun ReaderScreen(
                             Text(aiState.text, style = MaterialTheme.typography.bodyMedium, color = WarmIvory)
                         }
                         is AiUiState.SummarySuccess -> {
-                            Text(aiState.text, style = MaterialTheme.typography.bodyMedium, color = WarmIvory)
+                            Surface(
+                                color = ObsidianBlack.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.3f))
+                            ) {
+                                Text(
+                                    aiState.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = WarmIvory,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
                             Button(
                                 onClick = {
                                     onSaveAnnotation(
@@ -907,7 +1288,8 @@ fun ReaderScreen(
                                         AnnotationCategory.AI_SUMMARY,
                                         HighlightColorKey.EMERALD
                                     )
-                                    showAiSheet = false
+                                    onResetAiState()
+                                    showPassageToolSheet = false
                                 },
                                 shape = RoundedCornerShape(50),
                                 colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack),
@@ -947,32 +1329,105 @@ fun ReaderScreen(
                                         book.title,
                                         selectedChapterTitle,
                                         selectedParagraphIndex,
-                                        selectedExcerpt,
+                                        aiState.excerpt.ifBlank { selectedExcerpt },
                                         note,
                                         AnnotationCategory.AI_INSIGHT,
                                         aiState.result.suggestedColor
                                     )
                                     onResetAiState()
-                                    showAiSheet = false
+                                    showPassageToolSheet = false
                                 },
                                 shape = RoundedCornerShape(50),
                                 colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Simpan ke Cloud")
+                                Text("Simpan Anotasi AI ke Cloud")
                             }
                         }
                         is AiUiState.Error -> {
-                            Text(aiState.message, color = CrimsonError, style = MaterialTheme.typography.bodySmall)
-                            Button(
-                                onClick = { onGenerateAiAnnotation(book.title, selectedChapterTitle, selectedExcerpt) },
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack)
-                            ) {
-                                Text("Coba Lagi")
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(aiState.message, color = CrimsonError, style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            val retryTarget = lastAiQueryExcerpt.ifBlank { selectedExcerpt }
+                                            onGenerateAiAnnotation(book.title, selectedChapterTitle, retryTarget)
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                        colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBlack)
+                                    ) {
+                                        Text("Coba Lagi")
+                                    }
+                                    TextButton(onClick = {
+                                        showPassageToolSheet = false
+                                        onClose()
+                                        onOpenApiKeySettings()
+                                    }) {
+                                        Icon(Icons.Rounded.Key, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Atur API Key", color = ChampagneGold)
+                                    }
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfScrollablePageItem(
+    uri: Uri,
+    expectedSize: Long,
+    pageIndex: Int,
+    totalPages: Int,
+    heightPerWidthRatio: Float,
+    invertColors: Boolean,
+    invertMatrix: ColorMatrix,
+    accentColor: Color
+) {
+    val context = LocalContext.current
+    val uriString = uri.toString()
+    var bitmap by remember(uriString, pageIndex) {
+        mutableStateOf<Bitmap?>(BookEngine.getCachedPdfPage(uriString, pageIndex))
+    }
+
+    LaunchedEffect(uriString, pageIndex) {
+        if (bitmap == null) {
+            bitmap = BookEngine.renderPdfPageBitmap(context, uri, expectedSize, pageIndex)
+        }
+        // Pre-fetch next page smoothly in background for zero-stutter continuous scrolling
+        if (pageIndex + 1 < totalPages && BookEngine.getCachedPdfPage(uriString, pageIndex + 1) == null) {
+            BookEngine.renderPdfPageBitmap(context, uri, expectedSize, pageIndex + 1)
+        }
+    }
+
+    val safeAspect = (1f / heightPerWidthRatio.coerceIn(0.45f, 2.4f)).coerceIn(0.42f, 2.2f)
+    Surface(
+        color = if (invertColors) Color(0xFF17181E) else Color.White,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.08f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(safeAspect)
+    ) {
+        val bmp = bitmap
+        if (bmp != null && !bmp.isRecycled) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Halaman PDF ${pageIndex + 1}",
+                contentScale = ContentScale.Fit,
+                colorFilter = if (invertColors) ColorFilter.colorMatrix(invertMatrix) else null,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = accentColor, strokeWidth = 1.8.dp, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text("Hal. ${pageIndex + 1}", style = MaterialTheme.typography.labelSmall, color = MutedParchment)
                 }
             }
         }

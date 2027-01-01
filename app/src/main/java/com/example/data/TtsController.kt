@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -31,8 +32,9 @@ class TtsController(
 
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
-    private var queueItems: List<String> = emptyList()
-    private var activeIndex: Int = 0
+    @Volatile private var queueItems: List<String> = emptyList()
+    @Volatile private var activeIndex: Int = 0
+    @Volatile private var pendingPlayIndex: Int? = null
     private var sleepJob: Job? = null
 
     private val _state = MutableStateFlow(TtsUiState())
@@ -63,44 +65,63 @@ class TtsController(
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     val idx = utteranceId?.removePrefix("noctis_")?.toIntOrNull() ?: return
-                    _state.value = _state.value.copy(isPlaying = true, currentIndex = idx)
+                    _state.update { it.copy(isPlaying = true, currentIndex = idx) }
                 }
 
                 override fun onDone(utteranceId: String?) {
                     val finishedIdx = utteranceId?.removePrefix("noctis_")?.toIntOrNull() ?: return
                     val next = finishedIdx + 1
-                    if (_state.value.isPlaying && next < queueItems.size) {
+                    val items = queueItems
+                    if (_state.value.isPlaying && next < items.size) {
                         activeIndex = next
                         speakCurrent()
                     } else {
-                        _state.value = _state.value.copy(isPlaying = false)
+                        _state.update { it.copy(isPlaying = false) }
                     }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    _state.value = _state.value.copy(isPlaying = false, statusMessage = "Gagal memutar audio TTS.")
+                    _state.update { it.copy(isPlaying = false, statusMessage = "Gagal memutar audio TTS.") }
                 }
             })
-            _state.value = _state.value.copy(isReady = true, isAvailable = true, statusMessage = msg)
+            _state.update { it.copy(isReady = true, isAvailable = true, statusMessage = msg) }
+            val queuedStart = pendingPlayIndex
+            if (queuedStart != null && queueItems.isNotEmpty()) {
+                pendingPlayIndex = null
+                playFrom(queuedStart)
+            }
         } else {
-            _state.value = _state.value.copy(
-                isReady = false,
-                isAvailable = false,
-                statusMessage = "Mesin Text-to-Speech tidak tersedia di perangkat ini."
-            )
+            pendingPlayIndex = null
+            _state.update {
+                it.copy(
+                    isReady = false,
+                    isAvailable = false,
+                    statusMessage = "Mesin Text-to-Speech tidak tersedia di perangkat ini."
+                )
+            }
         }
     }
 
     fun setQueue(items: List<String>, startIndex: Int = 0) {
         queueItems = items
         activeIndex = startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        val queuedStart = pendingPlayIndex
+        if (_state.value.isReady && queuedStart != null && items.isNotEmpty()) {
+            pendingPlayIndex = null
+            playFrom(queuedStart)
+        }
     }
 
     fun playFrom(index: Int) {
-        if (!_state.value.isReady || queueItems.isEmpty()) return
-        activeIndex = index.coerceIn(0, queueItems.lastIndex)
-        _state.value = _state.value.copy(isPlaying = true, currentIndex = activeIndex)
+        val items = queueItems
+        if (!_state.value.isReady || items.isEmpty()) {
+            pendingPlayIndex = index.coerceAtLeast(0)
+            return
+        }
+        pendingPlayIndex = null
+        activeIndex = index.coerceIn(0, items.lastIndex)
+        _state.update { it.copy(isPlaying = true, currentIndex = activeIndex) }
         speakCurrent()
     }
 
@@ -114,13 +135,15 @@ class TtsController(
     }
 
     fun pause() {
+        pendingPlayIndex = null
         tts?.stop()
-        _state.value = _state.value.copy(isPlaying = false)
+        _state.update { it.copy(isPlaying = false) }
     }
 
     fun next() {
-        if (queueItems.isEmpty()) return
-        playFrom((activeIndex + 1).coerceAtMost(queueItems.lastIndex))
+        val items = queueItems
+        if (items.isEmpty()) return
+        playFrom((activeIndex + 1).coerceAtMost(items.lastIndex))
     }
 
     fun previous() {
@@ -131,28 +154,28 @@ class TtsController(
     fun updateRate(rate: Float) {
         val clamped = rate.coerceIn(0.6f, 1.8f)
         tts?.setSpeechRate(clamped)
-        _state.value = _state.value.copy(rate = clamped)
+        _state.update { it.copy(rate = clamped) }
     }
 
     fun updatePitch(pitch: Float) {
         val clamped = pitch.coerceIn(0.7f, 1.3f)
         tts?.setPitch(clamped)
-        _state.value = _state.value.copy(pitch = clamped)
+        _state.update { it.copy(pitch = clamped) }
     }
 
     fun setSleepTimer(minutes: Int) {
         sleepJob?.cancel()
         if (minutes <= 0) {
-            _state.value = _state.value.copy(sleepMinutesLeft = 0)
+            _state.update { it.copy(sleepMinutesLeft = 0) }
             return
         }
-        _state.value = _state.value.copy(sleepMinutesLeft = minutes)
+        _state.update { it.copy(sleepMinutesLeft = minutes) }
         sleepJob = scope.launch {
             var remaining = minutes
             while (remaining > 0) {
                 delay(60_000L)
                 remaining--
-                _state.value = _state.value.copy(sleepMinutesLeft = remaining)
+                _state.update { it.copy(sleepMinutesLeft = remaining) }
             }
             pause()
         }
@@ -166,6 +189,7 @@ class TtsController(
     }
 
     fun release() {
+        pendingPlayIndex = null
         sleepJob?.cancel()
         tts?.stop()
         tts?.shutdown()

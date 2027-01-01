@@ -104,6 +104,25 @@ data class BookRecord(
 ) {
     val parsedFormat: BookFormat get() = BookFormat.fromRaw(format)
     val parsedStatus: ReadingStatus get() = ReadingStatus.fromRaw(readingStatus)
+    val displayFormatBadge: String
+        get() {
+            val ext = fileName.substringAfterLast('.', "").lowercase()
+            return when (ext) {
+                "pdf" -> "PDF"
+                "epub" -> "ePub"
+                "txt" -> "TXT"
+                "md" -> "MD"
+                "html", "htm" -> "HTML"
+                "fb2" -> "FB2"
+                else -> when (parsedFormat) {
+                    BookFormat.PDF -> "PDF"
+                    BookFormat.EPUB -> "ePub"
+                    BookFormat.CLASSIC -> "DOC"
+                }
+            }
+        }
+    val isPdfFile: Boolean
+        get() = parsedFormat == BookFormat.PDF || fileName.lowercase().endsWith(".pdf")
 }
 
 @Keep
@@ -189,7 +208,10 @@ data class ParsedBookContent(
     val author: String,
     val chapters: List<BookChapter>,
     val isPdf: Boolean = false,
-    val pdfPageCount: Int = 0
+    val pdfPageCount: Int = 0,
+    val pdfAspectRatios: List<Float> = emptyList(),
+    val isError: Boolean = false,
+    val errorMessage: String = ""
 )
 
 data class AiAnnotationResult(

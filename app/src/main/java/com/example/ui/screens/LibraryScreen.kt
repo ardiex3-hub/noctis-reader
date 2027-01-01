@@ -379,7 +379,12 @@ fun LibraryScreen(
                         FilterChip(
                             selected = selected,
                             onClick = { formatFilter = if (selected) null else fmt },
-                            label = { Text(fmt.label, style = MaterialTheme.typography.labelMedium) },
+                            label = {
+                                Text(
+                                    text = if (fmt == BookFormat.EPUB) "ePub & Teks" else fmt.label,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
                             colors = FilterChipDefaults.filterChipColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
                                 labelColor = MutedParchment,
@@ -394,16 +399,30 @@ fun LibraryScreen(
 
             // Books List / Grid
             if (displayedBooks.isEmpty()) {
-                item {
-                    NoctisEmptyStateCard(
-                        icon = Icons.Rounded.Search,
-                        title = "Tidak Ada Hasil",
-                        description = "Tidak ada buku yang cocok dengan pencarian atau filter saat ini."
-                    )
+                item(key = "library_empty", contentType = "empty") {
+                    if (allBooks.isEmpty()) {
+                        NoctisEmptyStateCard(
+                            icon = Icons.Rounded.CreateNewFolder,
+                            title = stringResource(R.string.empty_library_title),
+                            description = stringResource(R.string.empty_library_desc),
+                            actionLabel = "Pindai Folder",
+                            onAction = onScanFolderClick
+                        )
+                    } else {
+                        NoctisEmptyStateCard(
+                            icon = Icons.Rounded.Search,
+                            title = "Tidak Ada Hasil",
+                            description = "Tidak ada buku yang cocok dengan pencarian atau filter saat ini."
+                        )
+                    }
                 }
             } else if (gridMode) {
                 val rows = displayedBooks.chunked(2)
-                items(rows) { rowItems ->
+                items(
+                    items = rows,
+                    key = { row -> row.joinToString("_") { it.id.ifBlank { it.title } } },
+                    contentType = { "book_grid_row" }
+                ) { rowItems ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -436,7 +455,7 @@ fun LibraryScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${book.parsedFormat.label} · ${book.progressPercent.roundToInt()}%",
+                                        text = "${book.displayFormatBadge} · ${book.progressPercent.roundToInt()}%",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ChampagneGold
                                     )
@@ -447,7 +466,11 @@ fun LibraryScreen(
                     }
                 }
             } else {
-                items(displayedBooks, key = { it.id }) { book ->
+                items(
+                    items = displayedBooks,
+                    key = { it.id.ifBlank { it.fileName.ifBlank { it.title } } },
+                    contentType = { "book_list_row" }
+                ) { book ->
                     LibraryBookListRow(
                         book = book,
                         onOpen = { onOpenBook(book) },
@@ -498,7 +521,7 @@ private fun LibraryBookListRow(
                         shape = RoundedCornerShape(4.dp)
                     ) {
                         Text(
-                            text = book.parsedFormat.label.uppercase(),
+                            text = book.displayFormatBadge.uppercase(),
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                             color = ChampagneGold,
                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)

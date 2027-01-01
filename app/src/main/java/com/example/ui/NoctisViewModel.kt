@@ -15,6 +15,7 @@ import com.example.data.BookFormat
 import com.example.data.BookRecord
 import com.example.data.DataUiState
 import com.example.data.HighlightColorKey
+import com.example.data.LocalAiKeyStore
 import com.example.data.NoctisRepository
 import com.example.data.ParsedBookContent
 import com.example.data.ReaderPreferences
@@ -25,7 +26,10 @@ import com.example.data.TtsController
 import com.example.data.TtsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +40,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 sealed interface AiUiState {
     data object Idle : AiUiState
@@ -54,13 +59,37 @@ data class ScanStatus(
 
 class NoctisViewModel @JvmOverloads constructor(
     application: Application,
-    private val repository: NoctisRepository = NoctisRepository(application),
-    private val aiRepository: AiAnnotationRepository = AiAnnotationRepository()
+    private val repository: NoctisRepository = NoctisRepository(application)
 ) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
+    private val localAiKeyStore = LocalAiKeyStore(appContext)
     val ttsController = TtsController(appContext, viewModelScope)
     val ttsState: StateFlow<TtsUiState> = ttsController.state
+
+    val customApiKeyState: StateFlow<String> = localAiKeyStore.apiKeyFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = ""
+        )
+
+    val refreshRateModeState: StateFlow<com.example.data.RefreshRateMode> = localAiKeyStore.refreshRateModeFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = com.example.data.RefreshRateMode.AUTO
+        )
+
+    private val aiRepository = AiAnnotationRepository(
+        customApiKeyProvider = { customApiKeyState.value }
+    )
+
+    private val _apiKeyTestStatus = MutableStateFlow<String?>(null)
+    val apiKeyTestStatus: StateFlow<String?> = _apiKeyTestStatus.asStateFlow()
+
+    private val _isTestingApiKey = MutableStateFlow(false)
+    val isTestingApiKey: StateFlow<Boolean> = _isTestingApiKey.asStateFlow()
 
     private fun <T> observeSafe(
         source: kotlinx.coroutines.flow.Flow<T>,
@@ -128,13 +157,20 @@ class NoctisViewModel @JvmOverloads constructor(
     val isSyncingNow: StateFlow<Boolean> = _isSyncingNow.asStateFlow()
 
     private var progressDebounceJob: Job? = null
+    private var openBookJob: Job? = null
+    private var aiJob: Job? = null
     private var sessionStartMillis: Long = 0L
     private var sessionStartPage: Int = 0
     private var sessionLatestPage: Int = 0
+    private var sessionTotalPages: Int = 1
+    private var sessionLatestChapter: Int = 0
+    private var sessionLatestChapterTitle: String = ""
+    private var hasPendingProgressFlush: Boolean = false
 
     init {
+        // Automatically clean up any previously seeded bundled sample books from Firestore
         viewModelScope.launch {
-            repository.seedBundledBooksIfEmpty()
+            repository.removeBundledBooksIfPresent()
         }
     }
 
@@ -146,42 +182,140 @@ class NoctisViewModel @JvmOverloads constructor(
         _aiState.value = AiUiState.Idle
     }
 
+    fun saveCustomGeminiApiKey(rawKey: String) {
+        viewModelScope.launch {
+            localAiKeyStore.saveApiKey(rawKey)
+            _apiKeyTestStatus.value = if (rawKey.trim().isEmpty()) {
+                "Kunci API dihapus. Menggunakan AI cloud default."
+            } else {
+                "Kunci API Gemini pribadi disimpan di perangkat ini."
+            }
+            _syncMessage.value = _apiKeyTestStatus.value
+        }
+    }
+
+    fun testCustomGeminiApiKey(rawKey: String) {
+        viewModelScope.launch {
+            _isTestingApiKey.value = true
+            _apiKeyTestStatus.value = null
+            val res = aiRepository.testUserApiKey(rawKey)
+            _isTestingApiKey.value = false
+            _apiKeyTestStatus.value = res.fold(
+                onSuccess = { msg -> "Berhasil! $msg" },
+                onFailure = { err -> "Gagal: ${err.localizedMessage ?: "periksa kunci API Anda"}" }
+            )
+        }
+    }
+
+    fun clearApiKeyStatus() {
+        _apiKeyTestStatus.value = null
+    }
+
+    fun setRefreshRateMode(mode: com.example.data.RefreshRateMode) {
+        viewModelScope.launch {
+            localAiKeyStore.saveRefreshRateMode(mode)
+        }
+    }
+
     fun triggerManualSync() {
         viewModelScope.launch {
             _isSyncingNow.value = true
-            delay(500)
-            repository.seedBundledBooksIfEmpty()
+            repository.removeBundledBooksIfPresent()
+            delay(350)
             _isSyncingNow.value = false
             _syncMessage.value = "Seluruh progres & anotasi tersinkron dengan cloud."
         }
     }
 
     fun openBook(book: BookRecord, autoStartTts: Boolean = false) {
+        openBookJob?.cancel()
         _activeBook.value = book
         _activeBookContent.value = null
         _isContentLoading.value = true
         sessionStartMillis = System.currentTimeMillis()
         sessionStartPage = book.currentPage
         sessionLatestPage = book.currentPage
-        viewModelScope.launch {
-            val content = BookEngine.loadBookContent(appContext, book)
+        openBookJob = viewModelScope.launch {
+            val content = try {
+                withTimeout(22_000L) {
+                    BookEngine.loadBookContent(appContext, book)
+                }
+            } catch (e: TimeoutCancellationException) {
+                ParsedBookContent(
+                    title = book.title,
+                    author = book.author,
+                    chapters = emptyList(),
+                    isError = true,
+                    errorMessage = "Waktu muat habis karena berkas terlalu besar atau akses penyimpanan lambat. Ketuk Coba Lagi."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ParsedBookContent(
+                    title = book.title,
+                    author = book.author,
+                    chapters = emptyList(),
+                    isError = true,
+                    errorMessage = "Gagal membuka buku: ${e.localizedMessage ?: "izin berkas dicabut"}."
+                )
+            }
             _activeBookContent.value = content
             _isContentLoading.value = false
 
-            if (!content.isPdf) {
+            if (!content.isError) {
+                val actualTotal = if (content.isPdf) {
+                    content.pdfPageCount
+                } else {
+                    content.chapters.sumOf { it.paragraphs.size }
+                }.coerceAtLeast(1)
+                sessionTotalPages = actualTotal
+                if (book.id.isNotBlank() && book.totalPages != actualTotal) {
+                    launch {
+                        repository.updateReadingProgress(
+                            bookId = book.id,
+                            currentPage = book.currentPage.coerceIn(0, actualTotal - 1),
+                            totalPages = actualTotal,
+                            currentChapter = book.currentChapter,
+                            chapterTitle = book.chapterTitle
+                        )
+                    }
+                }
+            }
+
+            if (!content.isPdf && !content.isError) {
                 val flatParagraphs = content.chapters.flatMap { it.paragraphs }
-                ttsController.setQueue(flatParagraphs, book.currentPage.coerceIn(0, (flatParagraphs.size - 1).coerceAtLeast(0)))
+                val safeIdx = book.currentPage.coerceIn(0, (flatParagraphs.size - 1).coerceAtLeast(0))
+                ttsController.setQueue(flatParagraphs, safeIdx)
                 if (autoStartTts && flatParagraphs.isNotEmpty()) {
-                    ttsController.playFrom(book.currentPage.coerceIn(0, flatParagraphs.lastIndex))
+                    ttsController.playFrom(safeIdx)
                 }
             }
         }
     }
 
     fun closeBook() {
+        openBookJob?.cancel()
+        aiJob?.cancel()
+        progressDebounceJob?.cancel()
         ttsController.pause()
         val book = _activeBook.value
         val startMs = sessionStartMillis
+        if (book != null && book.id.isNotBlank() && hasPendingProgressFlush) {
+            val pageToFlush = sessionLatestPage
+            val totalToFlush = sessionTotalPages.coerceAtLeast(1)
+            val chToFlush = sessionLatestChapter
+            val chTitleToFlush = sessionLatestChapterTitle
+            hasPendingProgressFlush = false
+            viewModelScope.launch {
+                repository.updateReadingProgress(
+                    bookId = book.id,
+                    currentPage = pageToFlush,
+                    totalPages = totalToFlush,
+                    currentChapter = chToFlush,
+                    chapterTitle = chTitleToFlush
+                )
+            }
+        }
         if (book != null && startMs > 0L) {
             val durationSec = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
             val pagesDelta = kotlin.math.abs(sessionLatestPage - sessionStartPage).coerceAtLeast(if (durationSec >= 20) 1 else 0)
@@ -199,6 +333,7 @@ class NoctisViewModel @JvmOverloads constructor(
             }
         }
         sessionStartMillis = 0L
+        hasPendingProgressFlush = false
         _activeBook.value = null
         _activeBookContent.value = null
         _aiState.value = AiUiState.Idle
@@ -213,17 +348,16 @@ class NoctisViewModel @JvmOverloads constructor(
     ) {
         sessionLatestPage = currentPage
         val safeTotal = totalPages.coerceAtLeast(1)
-        val pct = ((currentPage.toDouble() / safeTotal.toDouble()) * 100.0).coerceIn(0.0, 100.0)
-        _activeBook.value = book.copy(
-            currentPage = currentPage,
-            totalPages = safeTotal,
-            progressPercent = pct,
-            currentChapter = currentChapter,
-            chapterTitle = chapterTitle
-        )
+        sessionTotalPages = safeTotal
+        sessionLatestChapter = currentChapter
+        sessionLatestChapterTitle = chapterTitle
+        hasPendingProgressFlush = true
+        // NOTE: Do NOT mutate _activeBook on every scroll pixel (prevents ReaderScreen recomposition jank).
+        // Progress is debounced & persisted straight to Firestore.
         progressDebounceJob?.cancel()
         progressDebounceJob = viewModelScope.launch {
-            delay(1200L)
+            delay(1400L)
+            hasPendingProgressFlush = false
             repository.updateReadingProgress(
                 bookId = book.id,
                 currentPage = currentPage,
@@ -278,17 +412,25 @@ class NoctisViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             _scanStatus.value = ScanStatus(
                 isScanning = true,
-                message = "Memindai file ePub dan PDF secara otomatis…"
+                message = "Memindai ePub, PDF, TXT, MD, HTML, & FB2…"
             )
             try {
                 val (folderName, discovered) = BookEngine.scanFolderTree(appContext, treeUri)
                 var imported = 0
                 for (item in discovered) {
+                    val categoryLabel = when (item.extension) {
+                        "pdf" -> "Dokumen PDF"
+                        "epub" -> "Koleksi ePub"
+                        "txt", "md" -> "Catatan & Teks"
+                        "fb2" -> "Koleksi FB2"
+                        "html", "htm" -> "Artikel HTML"
+                        else -> "Koleksi Digital"
+                    }
                     val record = BookRecord(
                         title = item.title,
-                        author = if (item.format == BookFormat.PDF) "Dokumen PDF" else "Buku ePub",
+                        author = categoryLabel,
                         format = item.format.name,
-                        category = if (item.format == BookFormat.PDF) "Dokumen PDF" else "Koleksi ePub",
+                        category = categoryLabel,
                         coverKey = BookEngine.pickCoverKeyForTitle(item.title),
                         localUri = item.uri.toString(),
                         fileName = item.displayName,
@@ -308,11 +450,15 @@ class NoctisViewModel @JvmOverloads constructor(
                     isScanning = false,
                     discoveredCount = imported,
                     message = if (imported > 0) {
-                        "Ditemukan & disinkronkan $imported buku dari folder \"$folderName\"."
+                        "Ditemukan & disinkronkan $imported buku dari \"$folderName\"."
                     } else {
-                        "Tidak ada file .epub atau .pdf di dalam folder \"$folderName\"."
+                        "Tidak ada file buku yang didukung (.epub, .pdf, .txt, .md, .html, .fb2) di \"$folderName\"."
                     }
                 )
+                // Extract original covers in background after books appear in UI
+                launch {
+                    discovered.forEach { BookEngine.ensureCoverForDiscovered(appContext, it) }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -341,6 +487,7 @@ class NoctisViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             _scanStatus.value = ScanStatus(isScanning = true, message = "Mengimpor ${uris.size} dokumen…")
             var imported = 0
+            val discoveredList = mutableListOf<com.example.data.DiscoveredLocalBook>()
             for (uri in uris) {
                 try {
                     appContext.contentResolver.takePersistableUriPermission(
@@ -350,11 +497,20 @@ class NoctisViewModel @JvmOverloads constructor(
                 } catch (_: Exception) {
                 }
                 val info = BookEngine.inspectSingleDocument(appContext, uri) ?: continue
+                discoveredList.add(info)
+                val categoryLabel = when (info.extension) {
+                    "pdf" -> "Dokumen PDF"
+                    "epub" -> "Koleksi ePub"
+                    "txt", "md" -> "Catatan & Teks"
+                    "fb2" -> "Koleksi FB2"
+                    "html", "htm" -> "Artikel HTML"
+                    else -> "Koleksi Digital"
+                }
                 val record = BookRecord(
                     title = info.title,
-                    author = if (info.format == BookFormat.PDF) "Dokumen PDF" else "Buku ePub",
+                    author = categoryLabel,
                     format = info.format.name,
-                    category = if (info.format == BookFormat.PDF) "Dokumen PDF" else "Koleksi ePub",
+                    category = categoryLabel,
                     coverKey = BookEngine.pickCoverKeyForTitle(info.title),
                     localUri = info.uri.toString(),
                     fileName = info.displayName,
@@ -371,9 +527,12 @@ class NoctisViewModel @JvmOverloads constructor(
                 message = if (imported > 0) {
                     "$imported buku berhasil ditambahkan ke perpustakaan."
                 } else {
-                    "Format file tidak didukung. Pilih berkas .epub atau .pdf."
+                    "Format file belum didukung. Gunakan .epub, .pdf, .txt, .md, .html, atau .fb2."
                 }
             )
+            launch {
+                discoveredList.forEach { BookEngine.ensureCoverForDiscovered(appContext, it) }
+            }
         }
     }
 
@@ -413,11 +572,12 @@ class NoctisViewModel @JvmOverloads constructor(
     }
 
     fun generateAiAnnotation(bookTitle: String, chapterTitle: String, excerpt: String) {
+        aiJob?.cancel()
         if (excerpt.isBlank()) {
             _aiState.value = AiUiState.Error("Pilih atau masukkan kutipan terlebih dahulu.")
             return
         }
-        viewModelScope.launch {
+        aiJob = viewModelScope.launch {
             _aiState.value = AiUiState.Loading
             try {
                 val result = aiRepository.generateAutoAnnotation(
@@ -439,11 +599,12 @@ class NoctisViewModel @JvmOverloads constructor(
     }
 
     fun generateChapterSummary(bookTitle: String, chapterTitle: String, textBody: String) {
+        aiJob?.cancel()
         if (textBody.isBlank()) {
             _aiState.value = AiUiState.Error("Tidak ada teks bab untuk diringkas.")
             return
         }
-        viewModelScope.launch {
+        aiJob = viewModelScope.launch {
             _aiState.value = AiUiState.Loading
             try {
                 val full = aiRepository.streamChapterSummary(
@@ -482,6 +643,11 @@ class NoctisViewModel @JvmOverloads constructor(
 
     override fun onCleared() {
         super.onCleared()
+        aiJob?.cancel()
         ttsController.release()
+        // viewModelScope is already cancelled in onCleared(); release PDF session on an independent IO scope.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            BookEngine.releasePdfSession()
+        }
     }
 }

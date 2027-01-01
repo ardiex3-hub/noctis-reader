@@ -1,10 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -54,7 +49,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,7 +91,7 @@ private enum class ShelfFilter(val label: String) {
     ALL("Semua"),
     READING("Dibaca"),
     FAVORITE("Favorit"),
-    EPUB("ePub"),
+    EPUB("ePub & Teks"),
     PDF("PDF")
 }
 
@@ -107,7 +101,6 @@ fun ShelfScreen(
     userName: String,
     booksState: DataUiState<List<BookRecord>>,
     isSyncing: Boolean,
-    refreshRateHz: Int,
     onManualSync: () -> Unit,
     onScanFolderClick: () -> Unit,
     onOpenBook: (BookRecord, Boolean) -> Unit,
@@ -167,7 +160,7 @@ fun ShelfScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "RUANG BACA · ${refreshRateHz} Hz",
+                            text = "RUANG BACA",
                             style = MaterialTheme.typography.labelSmall,
                             color = ChampagneGold.copy(alpha = 0.85f),
                             letterSpacing = 1.6.sp
@@ -584,9 +577,6 @@ private fun Interactive3DBookshelfRow(
     onBookClick: (BookRecord) -> Unit
 ) {
     val listState = rememberLazyListState()
-    val scrollOffset by remember {
-        derivedStateOf { listState.firstVisibleItemScrollOffset.toFloat() }
-    }
 
     Column(
         modifier = Modifier
@@ -634,18 +624,21 @@ private fun Interactive3DBookshelfRow(
                     .fillMaxWidth()
                     .padding(bottom = 0.dp)
             ) {
-                itemsIndexed(books, key = { idx, item -> item.id.ifBlank { "${item.title}_$idx" } }) { index, book ->
-                    // Subtle dynamic 3D parallax angle reacting to scroll velocity/offset at 120Hz
-                    val dynamicTilt by animateFloatAsState(
-                        targetValue = (-10f + ((scrollOffset / 45f) * (if (index % 2 == 0) 1f else -1f))).coerceIn(-20f, 16f),
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        label = "shelf_parallax_tilt"
-                    )
+                itemsIndexed(
+                    items = books,
+                    key = { idx, item -> item.id.ifBlank { "${item.title}_$idx" } },
+                    contentType = { _, _ -> "shelf_book" }
+                ) { index, book ->
+                    // Draw-phase parallax tilt avoids item recomposition during 120Hz scrolling.
                     HardcoverBook3D(
                         book = book,
                         width = 114.dp,
                         height = 166.dp,
-                        tiltYDegrees = dynamicTilt,
+                        tiltYProvider = {
+                            val offset = listState.firstVisibleItemScrollOffset.toFloat()
+                            val direction = if (index % 2 == 0) 1f else -1f
+                            (-10f + ((offset / 65f) * direction)).coerceIn(-16f, 12f)
+                        },
                         onClick = { onBookClick(book) },
                         modifier = Modifier.testTag("shelf_book_${index}")
                     )
@@ -703,7 +696,7 @@ private fun BookDetailSheetContent(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "${book.parsedFormat.label.uppercase()} · ${book.category}",
+                    text = "${book.displayFormatBadge.uppercase()} · ${book.category}",
                     style = MaterialTheme.typography.labelSmall,
                     color = ChampagneGold,
                     letterSpacing = 1.sp

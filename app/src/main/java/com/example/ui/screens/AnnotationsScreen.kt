@@ -5,9 +5,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,11 +20,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,7 +50,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -53,6 +57,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -60,6 +65,7 @@ import com.example.data.AnnotationCategory
 import com.example.data.AnnotationRecord
 import com.example.data.BookRecord
 import com.example.data.DataUiState
+import com.example.data.HighlightColorKey
 import com.example.ui.AiUiState
 import com.example.ui.components.AiSparkleBadge
 import com.example.ui.components.NoctisEmptyStateCard
@@ -80,11 +86,13 @@ fun AnnotationsScreen(
     annotationsState: DataUiState<List<AnnotationRecord>>,
     books: List<BookRecord>,
     aiState: AiUiState,
+    hasCustomApiKey: Boolean,
     onGenerateAiAnnotation: (String, String, String) -> Unit,
-    onSaveAiAnnotation: (String, String, String, String, AnnotationCategory, com.example.data.HighlightColorKey) -> Unit,
+    onSaveAiAnnotation: (String, String, String, String, AnnotationCategory, HighlightColorKey) -> Unit,
     onResetAiState: () -> Unit,
     onDeleteAnnotation: (String) -> Unit,
-    onJumpToBook: (String) -> Unit
+    onJumpToBook: (String) -> Unit,
+    onOpenApiKeySettings: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var selectedCategory by remember { mutableStateOf<AnnotationCategory?>(null) }
@@ -116,7 +124,7 @@ fun AnnotationsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "WAWASAN & SOROTAN",
+                            text = if (hasCustomApiKey) "GEMINI API PRIBADI AKTIF" else "WAWASAN & SOROTAN",
                             style = MaterialTheme.typography.labelSmall,
                             color = ChampagneGold,
                             letterSpacing = 1.6.sp
@@ -144,6 +152,39 @@ fun AnnotationsScreen(
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Analisis AI", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            item {
+                Surface(
+                    onClick = onOpenApiKeySettings,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(0.7.dp, ChampagneGold.copy(alpha = 0.25f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = "Kunci API Gemini",
+                            tint = ChampagneGold,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (hasCustomApiKey) {
+                                "Menggunakan Kunci API Gemini pribadi. Ketuk untuk ubah."
+                            } else {
+                                "Anotasi bermasalah? Ketuk untuk tambah Kunci API Gemini sendiri."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedParchment,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -204,11 +245,15 @@ fun AnnotationsScreen(
                         border = BorderStroke(0.7.dp, accent.copy(alpha = 0.28f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .width(4.dp)
-                                    .height(120.dp)
+                                    .fillMaxHeight()
                                     .background(accent)
                             )
                             Column(
@@ -274,7 +319,7 @@ fun AnnotationsScreen(
                                 }
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    text = "${ann.bookTitle}${if (ann.chapterTitle.isNotBlank()) " · ${ann.chapterTitle}" else ""} · Hal. ${ann.pageNumber + 1}",
+                                    text = "${ann.bookTitle}${if (ann.chapterTitle.isNotBlank()) " · ${ann.chapterTitle}" else ""} · Bag. ${ann.pageNumber + 1}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SubtleTaupe
                                 )
@@ -290,9 +335,15 @@ fun AnnotationsScreen(
 
     if (showQuickAiDialog) {
         var excerptInput by remember { mutableStateOf("") }
-        val defaultTitle = books.firstOrNull()?.title ?: "Catatan Bebas"
+        var selectedBookId by remember { mutableStateOf(books.firstOrNull()?.id ?: "manual") }
+        val activeSelectedBook = books.firstOrNull { it.id == selectedBookId } ?: books.firstOrNull()
+        val defaultTitle = activeSelectedBook?.title ?: "Catatan Bebas"
+
         AlertDialog(
-            onDismissRequest = { showQuickAiDialog = false },
+            onDismissRequest = {
+                onResetAiState()
+                showQuickAiDialog = false
+            },
             containerColor = Color(0xFF151822),
             title = {
                 Row(
@@ -304,13 +355,43 @@ fun AnnotationsScreen(
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (books.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(books, key = { it.id }) { b ->
+                                val selected = b.id == selectedBookId
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { selectedBookId = b.id },
+                                    label = {
+                                        Text(
+                                            b.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = ObsidianBlack.copy(alpha = 0.6f),
+                                        labelColor = MutedParchment,
+                                        selectedContainerColor = GoldContainer,
+                                        selectedLabelColor = WarmGoldBright
+                                    ),
+                                    shape = RoundedCornerShape(50)
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = excerptInput,
                         onValueChange = { excerptInput = it },
                         placeholder = { Text("Tempel paragraf atau kutipan buku di sini…", color = SubtleTaupe) },
                         minLines = 3,
-                        maxLines = 5,
+                        maxLines = 6,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = ChampagneGold,
                             unfocusedBorderColor = MaterialTheme.colorScheme.outline,
@@ -330,7 +411,18 @@ fun AnnotationsScreen(
                             }
                         }
                         is AiUiState.Error -> {
-                            Text(aiState.message, color = CrimsonError, style = MaterialTheme.typography.bodySmall)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(aiState.message, color = CrimsonError, style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = {
+                                    onResetAiState()
+                                    showQuickAiDialog = false
+                                    onOpenApiKeySettings()
+                                }) {
+                                    Icon(Icons.Rounded.Key, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Tambah / Ubah API Key Gemini", color = ChampagneGold)
+                                }
+                            }
                         }
                         is AiUiState.AnnotationSuccess -> {
                             Surface(
@@ -369,9 +461,9 @@ fun AnnotationsScreen(
                                 append("Refleksi: ${aiState.result.reflectionQuestion}")
                             }
                             onSaveAiAnnotation(
-                                books.firstOrNull()?.id ?: "manual",
+                                activeSelectedBook?.id ?: "manual",
                                 defaultTitle,
-                                excerptInput,
+                                aiState.excerpt.ifBlank { excerptInput },
                                 combinedNote,
                                 AnnotationCategory.AI_INSIGHT,
                                 aiState.result.suggestedColor
@@ -394,7 +486,10 @@ fun AnnotationsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showQuickAiDialog = false }) {
+                TextButton(onClick = {
+                    onResetAiState()
+                    showQuickAiDialog = false
+                }) {
                     Text("Tutup", color = MutedParchment)
                 }
             }
