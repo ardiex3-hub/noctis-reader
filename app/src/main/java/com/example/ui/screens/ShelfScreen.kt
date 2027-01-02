@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -71,6 +72,7 @@ import com.example.data.DataUiState
 import com.example.data.ReadingStatus
 import com.example.ui.components.CloudSyncPill
 import com.example.ui.components.HardcoverBook3D
+import com.example.ui.components.NoctisConfirmDialog
 import com.example.ui.components.NoctisEmptyStateCard
 import com.example.ui.components.WalnutShelfLedge
 import com.example.ui.theme.AntiqueBronze
@@ -111,6 +113,7 @@ fun ShelfScreen(
 ) {
     var activeFilter by remember { mutableStateOf(ShelfFilter.ALL) }
     var selectedBook by remember { mutableStateOf<BookRecord?>(null) }
+    var pendingDeleteBook by remember { mutableStateOf<BookRecord?>(null) }
 
     val allBooks = (booksState as? DataUiState.Success)?.data.orEmpty()
     val filteredBooks = remember(allBooks, activeFilter) {
@@ -121,6 +124,10 @@ fun ShelfScreen(
             ShelfFilter.EPUB -> allBooks.filter { it.parsedFormat == BookFormat.EPUB || it.parsedFormat == BookFormat.CLASSIC }
             ShelfFilter.PDF -> allBooks.filter { it.parsedFormat == BookFormat.PDF }
         }
+    }
+
+    val byCategory = remember(filteredBooks) {
+        filteredBooks.groupBy { it.category.ifBlank { "Koleksi Umum" } }
     }
 
     val heroBook = remember(allBooks) {
@@ -286,18 +293,17 @@ fun ShelfScreen(
                             )
                         }
                     } else {
-                        // Primary 3D Walnut Bookshelf (All filtered volumes)
+                        // Primary Walnut Bookshelf (All filtered volumes)
                         item {
                             Interactive3DBookshelfRow(
-                                shelfTitle = "Rak Utama 3D",
-                                subtitle = "${filteredBooks.size} volume tersusun · geser untuk memutar sudut",
+                                shelfTitle = "Rak Utama",
+                                subtitle = "${filteredBooks.size} volume tersusun",
                                 books = filteredBooks,
                                 onBookClick = { selectedBook = it }
                             )
                         }
 
                         // Categorized shelves
-                        val byCategory = filteredBooks.groupBy { it.category.ifBlank { "Koleksi Umum" } }
                         if (byCategory.size > 1) {
                             byCategory.entries.forEach { (category, books) ->
                                 item(key = "shelf_$category") {
@@ -393,10 +399,23 @@ fun ShelfScreen(
                     },
                     onDelete = {
                         selectedBook = null
-                        onDeleteBook(freshBook)
+                        pendingDeleteBook = freshBook
                     }
                 )
             }
+        }
+
+        pendingDeleteBook?.let { bookToDelete ->
+            NoctisConfirmDialog(
+                title = "Hapus Buku?",
+                message = "\"${bookToDelete.title}\" akan dihapus dari rak dan daftar cloud Anda. File asli di penyimpanan perangkat tidak akan dihapus.",
+                confirmLabel = "Hapus",
+                onConfirm = {
+                    pendingDeleteBook = null
+                    onDeleteBook(bookToDelete)
+                },
+                onDismiss = { pendingDeleteBook = null }
+            )
         }
     }
 }
@@ -537,8 +556,8 @@ private fun ContinueReadingHeroCard(
                         Button(
                             onClick = onOpen,
                             shape = RoundedCornerShape(50),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                            modifier = Modifier.height(36.dp)
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Text("Baca", style = MaterialTheme.typography.labelLarge)
                         }
@@ -546,8 +565,8 @@ private fun ContinueReadingHeroCard(
                             onClick = onListenTts,
                             shape = RoundedCornerShape(50),
                             border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.45f)),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.height(36.dp)
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.GraphicEq,
@@ -629,16 +648,12 @@ private fun Interactive3DBookshelfRow(
                     key = { idx, item -> item.id.ifBlank { "${item.title}_$idx" } },
                     contentType = { _, _ -> "shelf_book" }
                 ) { index, book ->
-                    // Draw-phase parallax tilt avoids item recomposition during 120Hz scrolling.
+                    // Zero per-frame 3D matrix projection keeps horizontal shelf scrolling locked smoothly on Mali-G57 GPUs.
                     HardcoverBook3D(
                         book = book,
                         width = 114.dp,
                         height = 166.dp,
-                        tiltYProvider = {
-                            val offset = listState.firstVisibleItemScrollOffset.toFloat()
-                            val direction = if (index % 2 == 0) 1f else -1f
-                            (-10f + ((offset / 65f) * direction)).coerceIn(-16f, 12f)
-                        },
+                        tiltYDegrees = 0f,
                         onClick = { onBookClick(book) },
                         modifier = Modifier.testTag("shelf_book_${index}")
                     )

@@ -74,6 +74,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.BookEngine
 import com.example.data.DataUiState
 import com.example.data.RefreshRateMode
 import com.example.data.configureAppCheck
@@ -210,6 +211,11 @@ class MainActivity : ComponentActivity() {
             60
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        BookEngine.trimMemory(level)
+    }
 }
 
 @Composable
@@ -289,7 +295,14 @@ private fun MainAppShell(
     val apiKeyTestStatus by viewModel.apiKeyTestStatus.collectAsStateWithLifecycle()
     val isTestingApiKey by viewModel.isTestingApiKey.collectAsStateWithLifecycle()
     val refreshRateMode by viewModel.refreshRateModeState.collectAsStateWithLifecycle()
+    val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
     var activeRefreshRateHz by remember { mutableStateOf(initialRefreshRateHz) }
+
+    LaunchedEffect(activeTab) {
+        if (activeTab == NoctisTab.SETTINGS) {
+            viewModel.refreshCacheSize()
+        }
+    }
 
     LaunchedEffect(refreshRateMode) {
         activeRefreshRateHz = onApplyRefreshRateMode(refreshRateMode)
@@ -335,13 +348,16 @@ private fun MainAppShell(
             aiState = aiState,
             onClose = { viewModel.closeBook() },
             onRetryLoad = { viewModel.openBook(openBook, false) },
-            onOpenApiKeySettings = { activeTab = NoctisTab.SETTINGS },
+            onOpenApiKeySettings = {
+                viewModel.closeBook()
+                activeTab = NoctisTab.SETTINGS
+            },
             onPositionChanged = { page, total, chapter, title ->
                 viewModel.onReadingPositionChanged(openBook, page, total, chapter, title)
             },
             onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
-            onTtsToggle = { viewModel.ttsController.togglePlayPause() },
-            onTtsPlayFrom = { idx -> viewModel.ttsController.playFrom(idx) },
+            onTtsToggle = { viewModel.toggleTts() },
+            onTtsPlayFrom = { idx -> viewModel.playTtsFrom(idx) },
             onTtsPrev = { viewModel.ttsController.previous() },
             onTtsNext = { viewModel.ttsController.next() },
             onTtsRateChange = { rate -> viewModel.ttsController.updateRate(rate) },
@@ -376,7 +392,7 @@ private fun MainAppShell(
             bottomBar = {
                 if (!useNavRail) {
                     NavigationBar(
-                        containerColor = Color(0xFF0E1016).copy(alpha = 0.96f),
+                        containerColor = Color(0xFF0E1016),
                         contentColor = WarmIvory,
                         tonalElevation = 0.dp,
                         windowInsets = WindowInsets.navigationBars
@@ -537,6 +553,8 @@ private fun MainAppShell(
                                 onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
                                 onManualSync = { viewModel.triggerManualSync() },
                                 onScanFolderClick = { folderPickerLauncher.launch(null) },
+                                cacheSizeBytes = cacheSizeBytes,
+                                onClearCache = { viewModel.clearBookCache() },
                                 onSignOut = {
                                     viewModel.ttsController.pause()
                                     signOutUser(credentialManager, scope)

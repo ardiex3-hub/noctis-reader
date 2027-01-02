@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -141,24 +142,44 @@ fun searchInBook(
     paragraphs: List<SearchableParagraph>,
     query: String,
     maxResults: Int = 150
+): InBookSearchResult = searchInBookIndexed(
+    size = paragraphs.size,
+    getGlobalIndex = { paragraphs[it].globalIndex },
+    getChapterTitle = { paragraphs[it].chapterTitle },
+    getText = { paragraphs[it].text },
+    query = query,
+    maxResults = maxResults
+)
+
+/**
+ * Zero-allocation in-book search: scans paragraphs directly using ignoreCase=true
+ * without allocating lowercase copies or wrapper lists for an entire novel.
+ */
+fun searchInBookIndexed(
+    size: Int,
+    getGlobalIndex: (Int) -> Int,
+    getChapterTitle: (Int) -> String,
+    getText: (Int) -> String,
+    query: String,
+    maxResults: Int = 150,
+    onCheckActive: () -> Unit = {}
 ): InBookSearchResult {
     val trimmed = query.trim()
-    if (trimmed.length < 2 || paragraphs.isEmpty()) {
+    if (trimmed.length < 2 || size <= 0) {
         return InBookSearchResult(totalCount = 0, matches = emptyList())
     }
 
-    val lowerQuery = trimmed.lowercase()
     val queryLen = trimmed.length
     var totalMatches = 0
     val matches = ArrayList<InBookSearchMatch>(minOf(maxResults, 32))
 
-    for (para in paragraphs) {
-        val text = para.text
+    for (i in 0 until size) {
+        if ((i and 0xFF) == 0) onCheckActive()
+        val text = getText(i)
         if (text.length < queryLen) continue
-        val lowerText = text.lowercase()
         var fromIndex = 0
         while (true) {
-            val found = lowerText.indexOf(lowerQuery, fromIndex)
+            val found = text.indexOf(trimmed, fromIndex, ignoreCase = true)
             if (found < 0) break
             totalMatches++
 
@@ -175,8 +196,8 @@ fun searchInBook(
 
                 matches.add(
                     InBookSearchMatch(
-                        globalIndex = para.globalIndex,
-                        chapterTitle = para.chapterTitle,
+                        globalIndex = getGlobalIndex(i),
+                        chapterTitle = getChapterTitle(i),
                         snippet = prefix + body + suffix,
                         matchStartInSnippet = matchStart,
                         matchEndInSnippet = matchEnd
@@ -924,10 +945,10 @@ fun ReaderSearchSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(vertical = 2.dp)
                     ) {
-                        items(
-                            items = matches.withIndex().toList(),
-                            key = { (idx, m) -> "${idx}_${m.globalIndex}_${m.matchStartInSnippet}" }
-                        ) { (matchIdx, match) ->
+                        itemsIndexed(
+                            items = matches,
+                            key = { idx, m -> "${idx}_${m.globalIndex}_${m.matchStartInSnippet}" }
+                        ) { matchIdx, match ->
                             SearchResultSnippetCard(
                                 match = match,
                                 palette = palette,

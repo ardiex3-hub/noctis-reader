@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Key
@@ -44,10 +45,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -68,6 +71,7 @@ import com.example.data.DataUiState
 import com.example.data.HighlightColorKey
 import com.example.ui.AiUiState
 import com.example.ui.components.AiSparkleBadge
+import com.example.ui.components.NoctisConfirmDialog
 import com.example.ui.components.NoctisEmptyStateCard
 import com.example.ui.components.highlightColorForKey
 import com.example.ui.theme.ChampagneGold
@@ -97,6 +101,15 @@ fun AnnotationsScreen(
     val clipboard = LocalClipboardManager.current
     var selectedCategory by remember { mutableStateOf<AnnotationCategory?>(null) }
     var showQuickAiDialog by remember { mutableStateOf(false) }
+    var pendingDeleteAnnotationId by remember { mutableStateOf<String?>(null) }
+    var copiedAnnotationId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedAnnotationId) {
+        if (copiedAnnotationId != null) {
+            delay(1500L)
+            copiedAnnotationId = null
+        }
+    }
 
     val allItems = (annotationsState as? DataUiState.Success)?.data.orEmpty()
     val filtered = remember(allItems, selectedCategory) {
@@ -278,19 +291,21 @@ fun AnnotationsScreen(
                                                 )
                                             }
                                         }
+                                        val isCopied = copiedAnnotationId == ann.id
                                         IconButton(
                                             onClick = {
                                                 clipboard.setText(AnnotatedString("\"${ann.excerpt}\"\n\n${ann.note}"))
+                                                copiedAnnotationId = ann.id
                                             }
                                         ) {
                                             Icon(
-                                                Icons.Rounded.ContentCopy,
-                                                contentDescription = "Salin",
-                                                tint = MutedParchment,
+                                                imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                                contentDescription = if (isCopied) "Disalin" else "Salin",
+                                                tint = if (isCopied) com.example.ui.theme.EmeraldAccent else MutedParchment,
                                                 modifier = Modifier.size(17.dp)
                                             )
                                         }
-                                        IconButton(onClick = { onDeleteAnnotation(ann.id) }) {
+                                        IconButton(onClick = { pendingDeleteAnnotationId = ann.id }) {
                                             Icon(
                                                 Icons.Rounded.DeleteOutline,
                                                 contentDescription = "Hapus",
@@ -330,6 +345,19 @@ fun AnnotationsScreen(
             }
 
             item { Spacer(Modifier.height(92.dp)) }
+        }
+
+        pendingDeleteAnnotationId?.let { idToDelete ->
+            NoctisConfirmDialog(
+                title = "Hapus Anotasi?",
+                message = "Sorotan dan catatan AI ini akan dihapus permanen dari akun cloud Anda.",
+                confirmLabel = "Hapus",
+                onConfirm = {
+                    pendingDeleteAnnotationId = null
+                    onDeleteAnnotation(idToDelete)
+                },
+                onDismiss = { pendingDeleteAnnotationId = null }
+            )
         }
     }
 

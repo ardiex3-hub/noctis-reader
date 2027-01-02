@@ -94,6 +94,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -114,6 +115,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -150,6 +153,7 @@ import com.example.ui.theme.WarmGoldBright
 import com.example.ui.theme.WarmIvory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -191,7 +195,8 @@ fun ReaderScreen(
     onSaveAnnotation: (String, String, String, Int, String, String, AnnotationCategory, HighlightColorKey) -> Unit,
     onResetAiState: () -> Unit
 ) {
-    BackHandler(onBack = onClose)
+    var pdfZoom by remember(book.id) { mutableFloatStateOf(1f) }
+    var pdfPanX by remember(book.id) { mutableFloatStateOf(0f) }
 
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -218,13 +223,26 @@ fun ReaderScreen(
         ReaderFontKey.JAKARTA -> PlusJakartaSansFontFamily
     }
 
-    var showControls by remember { mutableStateOf(true) }
-    var showTypographySheet by remember { mutableStateOf(false) }
-    var showTtsBar by remember { mutableStateOf(ttsState.isPlaying) }
-    var showPassageToolSheet by remember { mutableStateOf(false) }
-    var showTocSheet by remember { mutableStateOf(false) }
-    var showSearchSheet by remember { mutableStateOf(false) }
-    var autoScrollEnabled by remember { mutableStateOf(false) }
+    var showControls by remember(book.id) { mutableStateOf(true) }
+    var showTypographySheet by remember(book.id) { mutableStateOf(false) }
+    var showTtsBar by remember(book.id) { mutableStateOf(ttsState.isPlaying) }
+    var showPassageToolSheet by remember(book.id) { mutableStateOf(false) }
+    var showTocSheet by remember(book.id) { mutableStateOf(false) }
+    var showSearchSheet by remember(book.id) { mutableStateOf(false) }
+    var autoScrollEnabled by remember(book.id) { mutableStateOf(false) }
+
+    BackHandler {
+        when {
+            pdfZoom > 1.05f -> {
+                pdfZoom = 1f
+                pdfPanX = 0f
+            }
+            showTtsBar && !ttsState.isPlaying -> {
+                showTtsBar = false
+            }
+            else -> onClose()
+        }
+    }
     var selectedExcerpt by remember { mutableStateOf("") }
     var selectedChapterTitle by remember { mutableStateOf(book.chapterTitle) }
     var selectedParagraphIndex by remember { mutableIntStateOf(book.currentPage) }
@@ -250,30 +268,37 @@ fun ReaderScreen(
         if (ttsState.isPlaying) showTtsBar = true
     }
 
-    val flatItems = remember(content) {
-        if (content == null || content.isPdf || content.isError) emptyList()
-        else buildList {
-            var idx = 0
-            content.chapters.forEach { chapter ->
-                chapter.paragraphs.forEachIndexed { pIdx, text ->
-                    add(
-                        FlatParagraph(
-                            globalIndex = idx++,
-                            chapterIndex = chapter.index,
-                            chapterTitle = chapter.title,
-                            isChapterStart = pIdx == 0,
-                            text = text
-                        )
-                    )
+    val preparedBook by produceState<Pair<List<FlatParagraph>, List<ChapterNavItem>>>(
+        initialValue = emptyList<FlatParagraph>() to emptyList(),
+        key1 = content
+    ) {
+        value = if (content == null || content.isPdf || content.isError) {
+            emptyList<FlatParagraph>() to emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                val flats = buildList {
+                    var idx = 0
+                    content.chapters.forEach { chapter ->
+                        chapter.paragraphs.forEachIndexed { pIdx, text ->
+                            add(
+                                FlatParagraph(
+                                    globalIndex = idx++,
+                                    chapterIndex = chapter.index,
+                                    chapterTitle = chapter.title,
+                                    isChapterStart = pIdx == 0,
+                                    text = text
+                                )
+                            )
+                        }
+                    }
                 }
+                val navItems = buildChapterNavItems(content.chapters)
+                flats to navItems
             }
         }
     }
-
-    val chapterNavItems = remember(content) {
-        if (content == null || content.isPdf || content.isError) emptyList()
-        else buildChapterNavItems(content.chapters)
-    }
+    val flatItems = preparedBook.first
+    val chapterNavItems = preparedBook.second
 
     // Precompute matching highlight colors once per book/annotation change instead of per visible paragraph during scroll
     val paragraphHighlightMap = remember(annotationsByParagraph, flatItems) {
@@ -322,8 +347,16 @@ fun ReaderScreen(
         isSearching = true
         delay(220L)
         val result = withContext(Dispatchers.Default) {
-            val searchable = flatItems.map { SearchableParagraph(it.globalIndex, it.chapterTitle, it.text) }
-            searchInBook(searchable, trimmed)
+            searchInBookIndexed(
+                size = flatItems.size,
+                getGlobalIndex = { flatItems[it].globalIndex },
+                getChapterTitle = { flatItems[it].chapterTitle },
+                getText = { flatItems[it].text },
+                query = trimmed,
+                onCheckActive = {
+                    coroutineContext.ensureActive()
+                }
+            )
         }
         searchMatches = result.matches
         totalSearchMatches = result.totalCount
@@ -384,8 +417,6 @@ fun ReaderScreen(
 
     // PDF Smooth Vertical Scroll State
     val pdfListState = rememberLazyListState()
-    var pdfZoom by remember { mutableFloatStateOf(1f) }
-    var pdfPanX by remember { mutableFloatStateOf(0f) }
     var pdfSliderDraft by remember(book.id) { mutableStateOf<Float?>(null) }
     var didInitialPdfScroll by remember(book.id, content?.pdfPageCount) { mutableStateOf(false) }
 
@@ -666,12 +697,13 @@ fun ReaderScreen(
                                 .clickable { openPassageTool(para) }
                                 .padding(vertical = 2.dp)
                         } else {
+                            val safeHighlight = highlightColor ?: palette.accent
                             val bgTint = when {
                                 isSearchPulse -> palette.accent.copy(alpha = 0.22f)
                                 isTtsActive -> palette.highlightFill
-                                else -> highlightColor!!.copy(alpha = 0.14f)
+                                else -> safeHighlight.copy(alpha = 0.14f)
                             }
-                            val barColor = if (isSearchPulse || isTtsActive) palette.accent else highlightColor!!
+                            val barColor = if (isSearchPulse || isTtsActive) palette.accent else safeHighlight
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
@@ -724,22 +756,21 @@ fun ReaderScreen(
             }
         }
 
-        // Warm Blue-Light Eye-Comfort Amber Overlay
-        if (preferences.warmthLevel > 0.01) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xFFFF9E3D).copy(alpha = (preferences.warmthLevel * 0.28).toFloat()))
-            )
-        }
-
-        // Software Night Dimmer Overlay
+        // Single combined eye-comfort warmth + night dimmer overlay (halves fullscreen GPU overdraw)
+        val warmthAlpha = if (preferences.warmthLevel > 0.01) (preferences.warmthLevel * 0.28).toFloat() else 0f
         val dimAlpha = (1.0 - preferences.brightness).coerceIn(0.0, 0.72).toFloat()
-        if (dimAlpha > 0.01f) {
+        if (warmthAlpha > 0.01f || dimAlpha > 0.01f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = dimAlpha))
+                    .drawBehind {
+                        if (warmthAlpha > 0.01f) {
+                            drawRect(Color(0xFFFF9E3D).copy(alpha = warmthAlpha))
+                        }
+                        if (dimAlpha > 0.01f) {
+                            drawRect(Color.Black.copy(alpha = dimAlpha))
+                        }
+                    }
             )
         }
 
@@ -775,7 +806,7 @@ fun ReaderScreen(
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Surface(
-                color = palette.surface.copy(alpha = 0.94f),
+                color = palette.surface,
                 border = BorderStroke(0.6.dp, palette.divider),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -996,7 +1027,7 @@ fun ReaderScreen(
 
                 if (showControls) {
                     Surface(
-                        color = palette.surface.copy(alpha = 0.94f),
+                        color = palette.surface,
                         shape = RoundedCornerShape(24.dp),
                         border = BorderStroke(0.7.dp, palette.divider),
                         modifier = Modifier.fillMaxWidth()
@@ -1277,29 +1308,41 @@ fun ReaderScreen(
                         }
                     }
 
-                    // 5 Highlight Color Swatches
-                    Row(
+                    // 5 Highlight Color Swatches (stacked cleanly so 5x48dp touch targets never crowd on 360dp phones)
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text("Warna Sorotan", style = MaterialTheme.typography.labelMedium, color = MutedParchment)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             HighlightColorKey.entries.forEach { key ->
                                 val c = highlightColorForKey(key)
                                 val isSel = key == selectedHighlightColor
                                 Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .size(34.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(c.copy(alpha = if (isSel) 1f else 0.55f))
-                                        .border(
-                                            width = if (isSel) 2.dp else 0.dp,
-                                            color = if (isSel) WarmIvory else Color.Transparent,
-                                            shape = CircleShape
-                                        )
+                                        .semantics { contentDescription = "Warna sorotan ${key.name.lowercase()}" }
                                         .clickable { selectedHighlightColor = key }
-                                )
+                                        .testTag("highlight_color_${key.name.lowercase()}")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(c.copy(alpha = if (isSel) 1f else 0.58f))
+                                            .border(
+                                                width = if (isSel) 2.2.dp else 0.dp,
+                                                color = if (isSel) WarmIvory else Color.Transparent,
+                                                shape = CircleShape
+                                            )
+                                    )
+                                }
                             }
                         }
                     }
@@ -1582,12 +1625,12 @@ private fun PdfScrollablePageItem(
     LaunchedEffect(uriString, pageIndex) {
         if (bitmap == null) {
             // Brief settle delay skips intermediate pages during rapid flings so landing page renders first
-            delay(45L)
+            delay(30L)
             bitmap = BookEngine.renderPdfPageBitmap(context, uri, expectedSize, pageIndex)
         }
         // Pre-fetch next page only after scrolling pauses briefly
         if (pageIndex + 1 < totalPages && BookEngine.getCachedPdfPage(uriString, pageIndex + 1) == null) {
-            delay(180L)
+            delay(120L)
             BookEngine.renderPdfPageBitmap(context, uri, expectedSize, pageIndex + 1)
         }
     }
@@ -1603,20 +1646,22 @@ private fun PdfScrollablePageItem(
     ) {
         val bmp = bitmap
         if (bmp != null && !bmp.isRecycled) {
+            val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "Halaman PDF ${pageIndex + 1}",
                 contentScale = ContentScale.Fit,
                 colorFilter = if (invertColors) ColorFilter.colorMatrix(invertMatrix) else null,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
+            // Static lightweight placeholder avoids spinning GPU animations across multiple unrendered pages
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = accentColor, strokeWidth = 1.8.dp, modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.height(6.dp))
-                    Text("Hal. ${pageIndex + 1}", style = MaterialTheme.typography.labelSmall, color = MutedParchment)
-                }
+                Text(
+                    text = "Memuat hal. ${pageIndex + 1}…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (invertColors) MutedParchment else Color(0xFF5A5D66)
+                )
             }
         }
     }

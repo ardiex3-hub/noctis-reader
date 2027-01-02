@@ -122,25 +122,29 @@ fun StatsScreen(
     val dayFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
     val labelFormat = remember { SimpleDateFormat("EE", Locale.forLanguageTag("id-ID")) }
 
-    val weeklyBars = remember(sessions) {
-        val byDate = sessions.groupBy { it.dateKey }
+    val minutesByDate = remember(sessions) {
+        sessions.groupBy { it.dateKey }
             .mapValues { entry -> entry.value.sumOf { it.durationSeconds } / 60f }
-        (6 downTo 0).map { offset ->
-            val cal = Calendar.getInstance()
-            cal.add(Calendar.DAY_OF_YEAR, -offset)
+    }
+
+    val weeklyBars = remember(minutesByDate) {
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, -6)
+        (0..6).map {
             val key = dayFormat.format(cal.time)
             val shortLabel = labelFormat.format(cal.time).take(3)
-            DayBarData(dateKey = key, label = shortLabel, minutes = byDate[key] ?: 0f)
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+            DayBarData(dateKey = key, label = shortLabel, minutes = minutesByDate[key] ?: 0f)
         }
     }
 
-    val heatmapDays = remember(sessions) {
-        val byDate = sessions.groupBy { it.dateKey }
-            .mapValues { entry -> entry.value.sumOf { it.durationSeconds } / 60f }
-        (27 downTo 0).map { offset ->
-            val cal = Calendar.getInstance()
-            cal.add(Calendar.DAY_OF_YEAR, -offset)
-            byDate[dayFormat.format(cal.time)] ?: 0f
+    val heatmapDays = remember(minutesByDate) {
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, -27)
+        (0..27).map {
+            val mins = minutesByDate[dayFormat.format(cal.time)] ?: 0f
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+            mins
         }
     }
 

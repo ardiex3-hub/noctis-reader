@@ -221,6 +221,75 @@ class NoctisRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    /**
+     * Batch-upserts imported local books using a single collection snapshot and chunked WriteBatch
+     * (turns 50+ sequential Firestore round-trips into < 1 second).
+     */
+    suspend fun upsertLocalBooksBatch(books: List<BookRecord>): Result<Int> {
+        if (books.isEmpty()) return Result.success(0)
+        val docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/books"
+        return try {
+            val uid = requireUserId()
+            val colRef = db.collection("users").document(uid).collection("books")
+            val existingIds = colRef.get().await().documents.mapTo(mutableSetOf()) { it.id }
+            val deviceLabel = currentDeviceLabel()
+            val deduplicated = books.distinctBy {
+                sanitizeDocId(it.fileName.ifBlank { it.title }.lowercase(Locale.ROOT))
+            }
+            var totalWritten = 0
+            for (chunk in deduplicated.chunked(400)) {
+                val batch = db.batch()
+                for (book in chunk) {
+                    val stableId = sanitizeDocId(
+                        book.fileName.ifBlank { book.title }.lowercase(Locale.ROOT)
+                    )
+                    val docRef = colRef.document(stableId)
+                    if (existingIds.contains(stableId)) {
+                        val updateMap = mapOf<String, Any>(
+                            "title" to book.title.ifBlank { "Buku Tanpa Judul" }.take(200),
+                            "author" to book.author.take(120),
+                            "localUri" to book.localUri.take(1000),
+                            "fileName" to book.fileName.take(255),
+                            "fileSizeBytes" to book.fileSizeBytes.coerceAtLeast(0L),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.update(docRef, updateMap)
+                    } else {
+                        val payload = mapOf(
+                            "title" to book.title.ifBlank { "Buku Tanpa Judul" }.take(200),
+                            "author" to book.author.take(120),
+                            "format" to book.parsedFormat.name,
+                            "category" to book.category.ifBlank { "Pustaka Lokal" }.take(60),
+                            "coverKey" to book.coverKey.ifBlank { "midnight" }.take(60),
+                            "localUri" to book.localUri.take(1000),
+                            "fileName" to book.fileName.take(255),
+                            "fileSizeBytes" to book.fileSizeBytes.coerceAtLeast(0L),
+                            "totalPages" to book.totalPages.coerceIn(1, 50000),
+                            "currentPage" to 0,
+                            "progressPercent" to 0.0,
+                            "currentChapter" to 0,
+                            "chapterTitle" to "",
+                            "favorite" to false,
+                            "lastDevice" to deviceLabel,
+                            "readingStatus" to ReadingStatus.WANT_TO_READ.name,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.set(docRef, payload)
+                    }
+                    totalWritten++
+                }
+                batch.commit().await()
+            }
+            Result.success(totalWritten)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun updateReadingProgress(
         bookId: String,
         currentPage: Int,

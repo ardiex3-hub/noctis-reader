@@ -51,13 +51,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import android.graphics.Bitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.data.BookEngine
 import com.example.data.BookRecord
 import com.example.data.HighlightColorKey
@@ -108,16 +111,21 @@ fun CloudSyncPill(
     modifier: Modifier = Modifier,
     onClick: () -> Unit = {}
 ) {
-    val infinite = rememberInfiniteTransition(label = "sync_pulse")
-    val pulse by infinite.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(if (isSyncing) 550 else 1800),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse_alpha"
-    )
+    val pulse = if (isSyncing) {
+        val infinite = rememberInfiniteTransition(label = "sync_pulse")
+        val animated by infinite.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(550),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "pulse_alpha"
+        )
+        animated
+    } else {
+        1.0f
+    }
     Surface(
         onClick = onClick,
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -203,14 +211,20 @@ fun HardcoverBook3D(
             .width(width + 10.dp)
             .height(height + 10.dp)
             .graphicsLayer {
-                cameraDistance = 14f * density
                 val baseTilt = tiltYProvider?.invoke() ?: tiltYDegrees
-                rotationY = (1f - pressBlend) * baseTilt
-                translationY = -14f * pressBlend
-                val scale = 1f + (0.045f * pressBlend)
-                scaleX = scale
-                scaleY = scale
-                transformOrigin = TransformOrigin(0.5f, 0.9f)
+                if (baseTilt != 0f) {
+                    cameraDistance = 14f * density
+                    rotationY = (1f - pressBlend) * baseTilt
+                } else {
+                    rotationY = 0f
+                }
+                if (pressBlend > 0f) {
+                    translationY = -14f * pressBlend
+                    val scale = 1f + (0.045f * pressBlend)
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = TransformOrigin(0.5f, 0.9f)
+                }
             }
             .clickable(
                 interactionSource = interactionSource,
@@ -273,8 +287,19 @@ fun HardcoverBook3D(
                 )
         ) {
             if (hasOriginalCover) {
+                val density = LocalDensity.current
+                val reqWidthPx = remember(width, density) { with(density) { width.roundToPx().coerceIn(96, 480) } }
+                val reqHeightPx = remember(height, density) { with(density) { height.roundToPx().coerceIn(128, 680) } }
+                val imageRequest = remember(coverFile, reqWidthPx, reqHeightPx) {
+                    ImageRequest.Builder(context)
+                        .data(coverFile)
+                        .size(reqWidthPx, reqHeightPx)
+                        .bitmapConfig(Bitmap.Config.RGB_565)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = coverFile,
+                    model = imageRequest,
                     contentDescription = book.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -559,3 +584,55 @@ fun AiSparkleBadge(label: String = "AI Insight", modifier: Modifier = Modifier) 
         }
     }
 }
+
+@Composable
+fun NoctisConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    dismissLabel: String = "Batal",
+    isDestructive: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF151822),
+        titleContentColor = WarmIvory,
+        textContentColor = MutedParchment,
+        title = {
+            Text(
+                text = title,
+                fontFamily = PlayfairDisplayFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 20.sp,
+                color = WarmIvory
+            )
+        },
+        text = {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MutedParchment
+            )
+        },
+        confirmButton = {
+            androidx.compose.material3.Button(
+                onClick = onConfirm,
+                shape = RoundedCornerShape(50),
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = if (isDestructive) com.example.ui.theme.CrimsonError else ChampagneGold,
+                    contentColor = if (isDestructive) WarmIvory else ObsidianBlack
+                )
+            ) {
+                Text(confirmLabel, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text(dismissLabel, color = MutedParchment)
+            }
+        }
+    )
+}
+

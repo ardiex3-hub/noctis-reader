@@ -69,6 +69,7 @@ import com.example.data.DataUiState
 import com.example.data.ScannedFolder
 import com.example.ui.ScanStatus
 import com.example.ui.components.HardcoverBook3D
+import com.example.ui.components.NoctisConfirmDialog
 import com.example.ui.components.NoctisEmptyStateCard
 import com.example.ui.theme.AntiqueBronze
 import com.example.ui.theme.ChampagneGold
@@ -103,6 +104,8 @@ fun LibraryScreen(
     onDeleteBook: (BookRecord) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    var pendingRemoveFolder by remember { mutableStateOf<ScannedFolder?>(null) }
+    var pendingDeleteBook by remember { mutableStateOf<BookRecord?>(null) }
     var selectedSort by remember { mutableStateOf(LibrarySort.RECENT) }
     var formatFilter by remember { mutableStateOf<BookFormat?>(null) }
     var gridMode by remember { mutableStateOf(false) }
@@ -316,7 +319,7 @@ fun LibraryScreen(
                                     IconButton(onClick = { onRescanFolder(folder) }) {
                                         Icon(Icons.Rounded.Refresh, contentDescription = "Pindai ulang", tint = ChampagneGold, modifier = Modifier.size(18.dp))
                                     }
-                                    IconButton(onClick = { onRemoveFolder(folder) }) {
+                                    IconButton(onClick = { pendingRemoveFolder = folder }) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus folder", tint = CrimsonError, modifier = Modifier.size(18.dp))
                                     }
                                 }
@@ -474,12 +477,38 @@ fun LibraryScreen(
                     LibraryBookListRow(
                         book = book,
                         onOpen = { onOpenBook(book) },
-                        onDelete = { onDeleteBook(book) }
+                        onDelete = { pendingDeleteBook = book }
                     )
                 }
             }
 
             item { Spacer(Modifier.height(92.dp)) }
+        }
+
+        pendingRemoveFolder?.let { folder ->
+            NoctisConfirmDialog(
+                title = "Hapus Folder Terpantau?",
+                message = "Folder \"${folder.displayName}\" akan dilepas dari daftar pemindaian otomatis. Buku yang sudah ada di pustaka tetap aman.",
+                confirmLabel = "Lepas",
+                onConfirm = {
+                    pendingRemoveFolder = null
+                    onRemoveFolder(folder)
+                },
+                onDismiss = { pendingRemoveFolder = null }
+            )
+        }
+
+        pendingDeleteBook?.let { bookToDelete ->
+            NoctisConfirmDialog(
+                title = "Hapus Buku?",
+                message = "\"${bookToDelete.title}\" akan dihapus dari pustaka cloud. File asli di perangkat Anda tetap aman.",
+                confirmLabel = "Hapus",
+                onConfirm = {
+                    pendingDeleteBook = null
+                    onDeleteBook(bookToDelete)
+                },
+                onDismiss = { pendingDeleteBook = null }
+            )
         }
     }
 }

@@ -255,7 +255,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = errorMessage!!,
+                                    text = errorMessage.orEmpty(),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = WarmIvory,
                                     textAlign = TextAlign.Center

@@ -66,6 +66,7 @@ import com.example.data.ReaderPreferences
 import com.example.data.ReaderThemeMode
 import com.example.data.RefreshRateMode
 import com.example.data.ScannedFolder
+import com.example.ui.components.NoctisConfirmDialog
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.DuskReaderPalette
@@ -99,10 +100,20 @@ fun SettingsScreen(
     onUpdatePreferences: ((ReaderPreferences) -> ReaderPreferences) -> Unit,
     onManualSync: () -> Unit,
     onScanFolderClick: () -> Unit,
+    cacheSizeBytes: Long = 0L,
+    onClearCache: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     var apiKeyDraft by remember(savedGeminiApiKey) { mutableStateOf(savedGeminiApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
+    val formattedCacheSize = remember(cacheSizeBytes) {
+        when {
+            cacheSizeBytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", cacheSizeBytes / (1024f * 1024f))
+            cacheSizeBytes >= 1024L -> "${cacheSizeBytes / 1024L} KB"
+            else -> "0 KB"
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -571,10 +582,51 @@ fun SettingsScreen(
                 }
             }
 
+            // Storage & Cache Management
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(22.dp),
+                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Penyimpanan & Cache", style = MaterialTheme.typography.titleMedium, color = WarmIvory)
+                            Text(
+                                text = "Cache sementara buku: $formattedCacheSize. Progres & sampul tetap aman.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedParchment
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        OutlinedButton(
+                            onClick = onClearCache,
+                            enabled = cacheSizeBytes > 0L,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = if (cacheSizeBytes > 0L) 0.5f else 0.2f)),
+                            modifier = Modifier.testTag("clear_cache_button")
+                        ) {
+                            Text(
+                                text = if (cacheSizeBytes > 0L) "Bersihkan" else "Bersih",
+                                color = if (cacheSizeBytes > 0L) WarmGoldBright else SubtleTaupe,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+            }
+
             // Sign Out
             item {
                 OutlinedButton(
-                    onClick = onSignOut,
+                    onClick = { showSignOutConfirm = true },
                     shape = RoundedCornerShape(50),
                     border = BorderStroke(0.9.dp, CrimsonError.copy(alpha = 0.55f)),
                     modifier = Modifier
@@ -589,6 +641,19 @@ fun SettingsScreen(
             }
 
             item { Spacer(Modifier.height(92.dp)) }
+        }
+
+        if (showSignOutConfirm) {
+            NoctisConfirmDialog(
+                title = "Keluar dari Akun?",
+                message = "Seluruh progres, anotasi, dan preferensi Anda tetap tersimpan aman di cloud untuk akun $userEmail.",
+                confirmLabel = "Keluar",
+                onConfirm = {
+                    showSignOutConfirm = false
+                    onSignOut()
+                },
+                onDismiss = { showSignOutConfirm = false }
+            )
         }
     }
 }

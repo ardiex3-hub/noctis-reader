@@ -32,6 +32,7 @@ class TtsController(
 
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
+    @Volatile private var isInitializing: Boolean = false
     @Volatile private var queueItems: List<String> = emptyList()
     @Volatile private var activeIndex: Int = 0
     @Volatile private var pendingPlayIndex: Int? = null
@@ -40,11 +41,32 @@ class TtsController(
     private val _state = MutableStateFlow(TtsUiState())
     val state: StateFlow<TtsUiState> = _state.asStateFlow()
 
-    init {
-        tts = TextToSpeech(appContext, this)
+    /**
+     * Lazy TTS initialization: avoids binding Google TTS (~40-80MB RAM & 300-800ms cold start)
+     * until the user explicitly requests audio narration.
+     */
+    private fun ensureEngineInitialized() {
+        if (tts != null || isInitializing) return
+        isInitializing = true
+        try {
+            tts = TextToSpeech(appContext, this)
+        } catch (_: Exception) {
+            isInitializing = false
+            tts = null
+            _state.update {
+                it.copy(
+                    isReady = false,
+                    isAvailable = false,
+                    statusMessage = "Mesin Text-to-Speech tidak tersedia di perangkat ini."
+                )
+            }
+        }
     }
 
+    fun hasQueue(): Boolean = queueItems.isNotEmpty()
+
     override fun onInit(status: Int) {
+        isInitializing = false
         if (status == TextToSpeech.SUCCESS) {
             val engine = tts ?: return
             val idLocale = Locale.forLanguageTag("id-ID")
@@ -93,6 +115,7 @@ class TtsController(
             }
         } else {
             pendingPlayIndex = null
+            tts = null
             _state.update {
                 it.copy(
                     isReady = false,
@@ -117,6 +140,7 @@ class TtsController(
         val items = queueItems
         if (!_state.value.isReady || items.isEmpty()) {
             pendingPlayIndex = index.coerceAtLeast(0)
+            ensureEngineInitialized()
             return
         }
         pendingPlayIndex = null
@@ -126,11 +150,19 @@ class TtsController(
     }
 
     fun togglePlayPause() {
-        if (!_state.value.isReady || queueItems.isEmpty()) return
+        val targetIdx = if (_state.value.currentIndex >= 0) _state.value.currentIndex else activeIndex
+        if (!_state.value.isReady) {
+            if (queueItems.isNotEmpty()) {
+                pendingPlayIndex = targetIdx.coerceAtLeast(0)
+                ensureEngineInitialized()
+            }
+            return
+        }
+        if (queueItems.isEmpty()) return
         if (_state.value.isPlaying) {
             pause()
         } else {
-            playFrom(if (_state.value.currentIndex >= 0) _state.value.currentIndex else activeIndex)
+            playFrom(targetIdx)
         }
     }
 
@@ -138,6 +170,14 @@ class TtsController(
         pendingPlayIndex = null
         tts?.stop()
         _state.update { it.copy(isPlaying = false) }
+    }
+
+    fun clearQueue() {
+        pause()
+        sleepJob?.cancel()
+        queueItems = emptyList()
+        activeIndex = 0
+        _state.update { it.copy(isPlaying = false, currentIndex = -1, sleepMinutesLeft = 0) }
     }
 
     fun next() {

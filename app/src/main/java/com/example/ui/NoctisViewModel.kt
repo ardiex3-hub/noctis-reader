@@ -157,6 +157,9 @@ class NoctisViewModel @JvmOverloads constructor(
     private val _isSyncingNow = MutableStateFlow(false)
     val isSyncingNow: StateFlow<Boolean> = _isSyncingNow.asStateFlow()
 
+    private val _cacheSizeBytes = MutableStateFlow(0L)
+    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
+
     private var progressDebounceJob: Job? = null
     private var openBookJob: Job? = null
     private var coverExtractionJob: Job? = null
@@ -168,11 +171,40 @@ class NoctisViewModel @JvmOverloads constructor(
     private var sessionLatestChapter: Int = 0
     private var sessionLatestChapterTitle: String = ""
     private var hasPendingProgressFlush: Boolean = false
+    private var loadedTtsBookId: String? = null
 
     init {
+        // Pre-warm cover cache (~1ms) so existing covers render on Frame 1 with zero flicker
+        viewModelScope.launch {
+            BookEngine.warmCoverCache(appContext)
+            _cacheSizeBytes.value = BookEngine.getCacheSizeBytes(appContext)
+        }
         // Automatically clean up any previously seeded bundled sample books from Firestore
         viewModelScope.launch {
             repository.removeBundledBooksIfPresent()
+        }
+    }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            _cacheSizeBytes.value = BookEngine.getCacheSizeBytes(appContext)
+        }
+    }
+
+    fun clearBookCache() {
+        viewModelScope.launch {
+            val freed = BookEngine.clearTemporaryCache(appContext)
+            _cacheSizeBytes.value = BookEngine.getCacheSizeBytes(appContext)
+            val mbText = if (freed >= 1024L * 1024L) {
+                String.format(java.util.Locale.US, "%.1f MB", freed / (1024f * 1024f))
+            } else {
+                "${freed / 1024L} KB"
+            }
+            _syncMessage.value = if (freed > 0L) {
+                "Cache dibersihkan ($mbText ruang dikosongkan). Progres & sampul tetap aman."
+            } else {
+                "Cache sudah bersih."
+            }
         }
     }
 
@@ -233,6 +265,12 @@ class NoctisViewModel @JvmOverloads constructor(
         openBookJob?.cancel()
         // Yield 100% of SAF disk I/O to book opening
         coverExtractionJob?.cancel()
+        loadedTtsBookId = null
+        ttsController.clearQueue()
+        // Drop previous book's PDF bitmaps if switching books
+        if (_activeBook.value?.id != book.id) {
+            BookEngine.clearPdfBitmaps()
+        }
         _activeBook.value = book
         _activeBookContent.value = null
         _isContentLoading.value = true
@@ -286,16 +324,42 @@ class NoctisViewModel @JvmOverloads constructor(
                 }
             }
 
-            if (!content.isPdf && !content.isError) {
-                val flatParagraphs = withContext(Dispatchers.Default) {
-                    content.chapters.flatMap { it.paragraphs }
-                }
-                val safeIdx = book.currentPage.coerceIn(0, (flatParagraphs.size - 1).coerceAtLeast(0))
-                ttsController.setQueue(flatParagraphs, safeIdx)
-                if (autoStartTts && flatParagraphs.isNotEmpty()) {
-                    ttsController.playFrom(safeIdx)
-                }
+            if (autoStartTts && !content.isPdf && !content.isError) {
+                playTtsFrom(book.currentPage)
             }
+        }
+    }
+
+    private fun ensureTtsQueueLoadedThen(preferredIndex: Int? = null, action: () -> Unit) {
+        val book = _activeBook.value ?: return
+        val content = _activeBookContent.value ?: return
+        if (content.isPdf || content.isError) return
+        if (loadedTtsBookId == book.id && ttsController.hasQueue()) {
+            action()
+            return
+        }
+        viewModelScope.launch {
+            val flatParagraphs = withContext(Dispatchers.Default) {
+                content.chapters.flatMap { it.paragraphs }
+            }
+            if (flatParagraphs.isEmpty() || _activeBook.value?.id != book.id) return@launch
+            val startIdx = (preferredIndex ?: sessionLatestPage)
+                .coerceIn(0, flatParagraphs.lastIndex)
+            ttsController.setQueue(flatParagraphs, startIdx)
+            loadedTtsBookId = book.id
+            action()
+        }
+    }
+
+    fun toggleTts() {
+        ensureTtsQueueLoadedThen {
+            ttsController.togglePlayPause()
+        }
+    }
+
+    fun playTtsFrom(index: Int) {
+        ensureTtsQueueLoadedThen(preferredIndex = index) {
+            ttsController.playFrom(index)
         }
     }
 
@@ -303,7 +367,12 @@ class NoctisViewModel @JvmOverloads constructor(
         openBookJob?.cancel()
         aiJob?.cancel()
         progressDebounceJob?.cancel()
-        ttsController.pause()
+        loadedTtsBookId = null
+        ttsController.clearQueue()
+        BookEngine.clearPdfBitmaps()
+        viewModelScope.launch {
+            BookEngine.releasePdfSession()
+        }
         val book = _activeBook.value
         val startMs = sessionStartMillis
         if (book != null && book.id.isNotBlank() && hasPendingProgressFlush) {
@@ -397,6 +466,9 @@ class NoctisViewModel @JvmOverloads constructor(
     }
 
     fun deleteBook(book: BookRecord) {
+        if (_activeBook.value?.id == book.id && book.id.isNotBlank()) {
+            closeBook()
+        }
         viewModelScope.launch {
             val res = repository.deleteBook(book.id)
             if (res.isSuccess) {
@@ -422,8 +494,7 @@ class NoctisViewModel @JvmOverloads constructor(
             )
             try {
                 val (folderName, discovered) = BookEngine.scanFolderTree(appContext, treeUri)
-                var imported = 0
-                for (item in discovered) {
+                val records = discovered.map { item ->
                     val categoryLabel = when (item.extension) {
                         "pdf" -> "Dokumen PDF"
                         "epub" -> "Koleksi ePub"
@@ -432,7 +503,7 @@ class NoctisViewModel @JvmOverloads constructor(
                         "html", "htm" -> "Artikel HTML"
                         else -> "Koleksi Digital"
                     }
-                    val record = BookRecord(
+                    BookRecord(
                         title = item.title,
                         author = categoryLabel,
                         format = item.format.name,
@@ -443,10 +514,8 @@ class NoctisViewModel @JvmOverloads constructor(
                         fileSizeBytes = item.sizeBytes,
                         totalPages = 1
                     )
-                    if (repository.upsertLocalBook(record).isSuccess) {
-                        imported++
-                    }
                 }
+                val imported = repository.upsertLocalBooksBatch(records).getOrDefault(0)
                 repository.saveScannedFolder(
                     displayName = folderName,
                     treeUri = treeUri.toString(),
@@ -493,8 +562,8 @@ class NoctisViewModel @JvmOverloads constructor(
         if (uris.isEmpty()) return
         viewModelScope.launch {
             _scanStatus.value = ScanStatus(isScanning = true, message = "Mengimpor ${uris.size} dokumen…")
-            var imported = 0
             val discoveredList = mutableListOf<com.example.data.DiscoveredLocalBook>()
+            val records = mutableListOf<BookRecord>()
             for (uri in uris) {
                 try {
                     appContext.contentResolver.takePersistableUriPermission(
@@ -513,21 +582,21 @@ class NoctisViewModel @JvmOverloads constructor(
                     "html", "htm" -> "Artikel HTML"
                     else -> "Koleksi Digital"
                 }
-                val record = BookRecord(
-                    title = info.title,
-                    author = categoryLabel,
-                    format = info.format.name,
-                    category = categoryLabel,
-                    coverKey = BookEngine.pickCoverKeyForTitle(info.title),
-                    localUri = info.uri.toString(),
-                    fileName = info.displayName,
-                    fileSizeBytes = info.sizeBytes,
-                    totalPages = 1
+                records.add(
+                    BookRecord(
+                        title = info.title,
+                        author = categoryLabel,
+                        format = info.format.name,
+                        category = categoryLabel,
+                        coverKey = BookEngine.pickCoverKeyForTitle(info.title),
+                        localUri = info.uri.toString(),
+                        fileName = info.displayName,
+                        fileSizeBytes = info.sizeBytes,
+                        totalPages = 1
+                    )
                 )
-                if (repository.upsertLocalBook(record).isSuccess) {
-                    imported++
-                }
             }
+            val imported = repository.upsertLocalBooksBatch(records).getOrDefault(0)
             _scanStatus.value = ScanStatus(
                 isScanning = false,
                 discoveredCount = imported,
@@ -653,6 +722,7 @@ class NoctisViewModel @JvmOverloads constructor(
         super.onCleared()
         aiJob?.cancel()
         ttsController.release()
+        BookEngine.clearPdfBitmaps()
         // viewModelScope is already cancelled in onCleared(); release PDF session on an independent IO scope.
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             BookEngine.releasePdfSession()
