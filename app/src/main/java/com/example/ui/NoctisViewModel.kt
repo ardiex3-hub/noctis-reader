@@ -10,21 +10,27 @@ import com.example.data.AiAnnotationRepository
 import com.example.data.AiAnnotationResult
 import com.example.data.AnnotationCategory
 import com.example.data.AnnotationRecord
+import com.example.data.BookChapter
 import com.example.data.BookEngine
-import com.example.data.BookFormat
 import com.example.data.BookRecord
 import com.example.data.DataUiState
+import com.example.data.DiscoveredLocalBook
 import com.example.data.HighlightColorKey
 import com.example.data.LocalAiKeyStore
+import com.example.data.LocalLibraryStore
 import com.example.data.NoctisRepository
 import com.example.data.ParsedBookContent
 import com.example.data.ReaderPreferences
 import com.example.data.ReadingSession
 import com.example.data.ReadingStatus
+import com.example.data.RefreshRateMode
 import com.example.data.ScannedFolder
 import com.example.data.TtsController
 import com.example.data.TtsUiState
-import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,12 +42,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.Locale
 
 sealed interface AiUiState {
     data object Idle : AiUiState
@@ -58,15 +63,30 @@ data class ScanStatus(
     val discoveredCount: Int = 0
 )
 
+/**
+ * Local-first ViewModel:
+ * - Launches instantaneously with an empty local library (no login wall, no eager Firestore listeners).
+ * - Uses true lazy per-chapter EPUB loading (max 3 chapters in RAM).
+ * - Cloud sync with Google Sign-In is strictly optional and manual.
+ */
 class NoctisViewModel @JvmOverloads constructor(
     application: Application,
     private val repository: NoctisRepository = NoctisRepository(application)
 ) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
+    private val localStore = LocalLibraryStore(appContext)
     private val localAiKeyStore = LocalAiKeyStore(appContext)
     val ttsController = TtsController(appContext, viewModelScope)
     val ttsState: StateFlow<TtsUiState> = ttsController.state
+
+    // Optional cloud authentication state (nullable; app works 100% offline without login)
+    private val _cloudUser = MutableStateFlow<FirebaseUser?>(Firebase.auth.currentUser)
+    val cloudUser: StateFlow<FirebaseUser?> = _cloudUser.asStateFlow()
+
+    private val authStateListener = FirebaseAuth.AuthStateListener { auth ->
+        _cloudUser.value = auth.currentUser
+    }
 
     val customApiKeyState: StateFlow<String> = localAiKeyStore.apiKeyFlow
         .stateIn(
@@ -75,11 +95,11 @@ class NoctisViewModel @JvmOverloads constructor(
             initialValue = ""
         )
 
-    val refreshRateModeState: StateFlow<com.example.data.RefreshRateMode> = localAiKeyStore.refreshRateModeFlow
+    val refreshRateModeState: StateFlow<RefreshRateMode> = localAiKeyStore.refreshRateModeFlow
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.Eagerly,
-            initialValue = com.example.data.RefreshRateMode.AUTO
+            initialValue = RefreshRateMode.AUTO
         )
 
     private val aiRepository = AiAnnotationRepository(
@@ -92,49 +112,51 @@ class NoctisViewModel @JvmOverloads constructor(
     private val _isTestingApiKey = MutableStateFlow(false)
     val isTestingApiKey: StateFlow<Boolean> = _isTestingApiKey.asStateFlow()
 
-    private fun <T> observeSafe(
-        source: kotlinx.coroutines.flow.Flow<T>,
-        fallbackMessage: String
-    ): StateFlow<DataUiState<T>> = source
-        .map<T, DataUiState<T>> { DataUiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val root = firestoreError ?: error
-            emit(DataUiState.Error(root.localizedMessage ?: fallbackMessage))
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
-            initialValue = DataUiState.Loading
-        )
+    val booksState: StateFlow<DataUiState<List<BookRecord>>> = combine(
+        localStore.isLoaded,
+        localStore.books
+    ) { loaded, list ->
+        if (!loaded) DataUiState.Loading else DataUiState.Success(list)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = DataUiState.Loading
+    )
 
-    val booksState: StateFlow<DataUiState<List<BookRecord>>> =
-        observeSafe(repository.observeBooks(), "Gagal memuat perpustakaan cloud.")
+    val annotationsState: StateFlow<DataUiState<List<AnnotationRecord>>> = combine(
+        localStore.isLoaded,
+        localStore.annotations
+    ) { loaded, list ->
+        if (!loaded) DataUiState.Loading else DataUiState.Success(list)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = DataUiState.Loading
+    )
 
-    val annotationsState: StateFlow<DataUiState<List<AnnotationRecord>>> =
-        observeSafe(repository.observeAnnotations(), "Gagal memuat anotasi cloud.")
+    val sessionsState: StateFlow<DataUiState<List<ReadingSession>>> = combine(
+        localStore.isLoaded,
+        localStore.sessions
+    ) { loaded, list ->
+        if (!loaded) DataUiState.Loading else DataUiState.Success(list)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = DataUiState.Loading
+    )
 
-    val sessionsState: StateFlow<DataUiState<List<ReadingSession>>> =
-        observeSafe(repository.observeReadingSessions(), "Gagal memuat statistik membaca.")
+    val foldersState: StateFlow<DataUiState<List<ScannedFolder>>> = combine(
+        localStore.isLoaded,
+        localStore.folders
+    ) { loaded, list ->
+        if (!loaded) DataUiState.Loading else DataUiState.Success(list)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = DataUiState.Loading
+    )
 
-    val foldersState: StateFlow<DataUiState<List<ScannedFolder>>> =
-        observeSafe(repository.observeFolders(), "Gagal memuat daftar folder.")
-
-    val preferencesState: StateFlow<ReaderPreferences> = repository.observePreferences()
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
-            initialValue = ReaderPreferences()
-        )
+    val preferencesState: StateFlow<ReaderPreferences> = localStore.preferences
 
     private val _scanStatus = MutableStateFlow(ScanStatus())
     val scanStatus: StateFlow<ScanStatus> = _scanStatus.asStateFlow()
@@ -151,6 +173,18 @@ class NoctisViewModel @JvmOverloads constructor(
     private val _activeBookContent = MutableStateFlow<ParsedBookContent?>(null)
     val activeBookContent: StateFlow<ParsedBookContent?> = _activeBookContent.asStateFlow()
 
+    private val _activeChapterIndex = MutableStateFlow(0)
+    val activeChapterIndex: StateFlow<Int> = _activeChapterIndex.asStateFlow()
+
+    private val _activeChapterContent = MutableStateFlow<BookChapter?>(null)
+    val activeChapterContent: StateFlow<BookChapter?> = _activeChapterContent.asStateFlow()
+
+    private val _isChapterLoading = MutableStateFlow(false)
+    val isChapterLoading: StateFlow<Boolean> = _isChapterLoading.asStateFlow()
+
+    private val _pendingJumpParagraph = MutableStateFlow<Int?>(null)
+    val pendingJumpParagraph: StateFlow<Int?> = _pendingJumpParagraph.asStateFlow()
+
     private val _isContentLoading = MutableStateFlow(false)
     val isContentLoading: StateFlow<Boolean> = _isContentLoading.asStateFlow()
 
@@ -160,8 +194,12 @@ class NoctisViewModel @JvmOverloads constructor(
     private val _cacheSizeBytes = MutableStateFlow(0L)
     val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
 
+    private val _coverVersion = MutableStateFlow(0)
+    val coverVersion: StateFlow<Int> = _coverVersion.asStateFlow()
+
     private var progressDebounceJob: Job? = null
     private var openBookJob: Job? = null
+    private var loadChapterJob: Job? = null
     private var coverExtractionJob: Job? = null
     private var aiJob: Job? = null
     private var sessionStartMillis: Long = 0L
@@ -169,19 +207,44 @@ class NoctisViewModel @JvmOverloads constructor(
     private var sessionLatestPage: Int = 0
     private var sessionTotalPages: Int = 1
     private var sessionLatestChapter: Int = 0
+    private var sessionTotalChapters: Int = 1
     private var sessionLatestChapterTitle: String = ""
     private var hasPendingProgressFlush: Boolean = false
-    private var loadedTtsBookId: String? = null
+    private var loadedTtsKey: String? = null
 
     init {
-        // Pre-warm cover cache (~1ms) so existing covers render on Frame 1 with zero flicker
+        Firebase.auth.addAuthStateListener(authStateListener)
         viewModelScope.launch {
+            localStore.ensureLoaded()
             BookEngine.warmCoverCache(appContext)
+            _coverVersion.value += 1
             _cacheSizeBytes.value = BookEngine.getCacheSizeBytes(appContext)
         }
-        // Automatically clean up any previously seeded bundled sample books from Firestore
-        viewModelScope.launch {
-            repository.removeBundledBooksIfPresent()
+    }
+
+    private fun scheduleCoverExtraction(items: List<DiscoveredLocalBook>) {
+        coverExtractionJob?.cancel()
+        if (items.isEmpty()) return
+        coverExtractionJob = viewModelScope.launch(Dispatchers.IO) {
+            var extractedSinceEmit = 0
+            var processed = 0
+            for (item in items.take(30)) {
+                if (_activeBook.value != null) break
+                if (item.sizeBytes > 15L * 1024L * 1024L && item.extension == "epub") continue
+                val saved = BookEngine.ensureCoverForDiscovered(appContext, item)
+                if (saved != null) {
+                    extractedSinceEmit++
+                    if (extractedSinceEmit >= 3) {
+                        _coverVersion.value += 1
+                        extractedSinceEmit = 0
+                    }
+                }
+                processed++
+                if (processed < items.size) delay(120L)
+            }
+            if (extractedSinceEmit > 0) {
+                _coverVersion.value += 1
+            }
         }
     }
 
@@ -196,12 +259,12 @@ class NoctisViewModel @JvmOverloads constructor(
             val freed = BookEngine.clearTemporaryCache(appContext)
             _cacheSizeBytes.value = BookEngine.getCacheSizeBytes(appContext)
             val mbText = if (freed >= 1024L * 1024L) {
-                String.format(java.util.Locale.US, "%.1f MB", freed / (1024f * 1024f))
+                String.format(Locale.US, "%.1f MB", freed / (1024f * 1024f))
             } else {
                 "${freed / 1024L} KB"
             }
             _syncMessage.value = if (freed > 0L) {
-                "Cache dibersihkan ($mbText ruang dikosongkan). Progres & sampul tetap aman."
+                "Cache dibersihkan ($mbText dikosongkan). Progres & sampul tetap aman."
             } else {
                 "Cache sudah bersih."
             }
@@ -210,6 +273,10 @@ class NoctisViewModel @JvmOverloads constructor(
 
     fun clearSyncMessage() {
         _syncMessage.value = null
+    }
+
+    fun consumePendingJumpParagraph() {
+        _pendingJumpParagraph.value = null
     }
 
     fun resetAiState() {
@@ -245,50 +312,87 @@ class NoctisViewModel @JvmOverloads constructor(
         _apiKeyTestStatus.value = null
     }
 
-    fun setRefreshRateMode(mode: com.example.data.RefreshRateMode) {
+    fun setRefreshRateMode(mode: RefreshRateMode) {
         viewModelScope.launch {
             localAiKeyStore.saveRefreshRateMode(mode)
         }
     }
 
-    fun triggerManualSync() {
+    /**
+     * Strictly optional manual cloud sync when user chooses to sign in with Google in Profil.
+     */
+    fun syncWithCloudOptional() {
+        val user = Firebase.auth.currentUser
+        if (user == null) {
+            _syncMessage.value = "Masuk dengan Google terlebih dahulu di tab Profil jika ingin cadangan cloud."
+            return
+        }
         viewModelScope.launch {
             _isSyncingNow.value = true
-            repository.removeBundledBooksIfPresent()
-            delay(350)
-            _isSyncingNow.value = false
-            _syncMessage.value = "Seluruh progres & anotasi tersinkron dengan cloud."
+            try {
+                // 1) Pull remote snapshot once & merge into local library
+                val remoteRes = repository.fetchRemoteSnapshotOnce()
+                remoteRes.getOrNull()?.let { snap ->
+                    localStore.mergeRemoteSnapshot(
+                        remoteBooks = snap.books,
+                        remoteAnnotations = snap.annotations,
+                        remoteSessions = snap.sessions,
+                        remoteFolders = snap.folders,
+                        remotePrefs = snap.preferences
+                    )
+                }
+                // 2) Push local library books & prefs up to cloud
+                val localBooks = localStore.books.value
+                if (localBooks.isNotEmpty()) {
+                    repository.upsertLocalBooksBatch(localBooks)
+                }
+                repository.savePreferences(localStore.preferences.value)
+                _syncMessage.value = "Sinkronisasi cloud opsional selesai."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _syncMessage.value = "Sinkronisasi gagal: ${e.localizedMessage ?: "periksa koneksi internet"}"
+            } finally {
+                _isSyncingNow.value = false
+            }
         }
     }
 
     fun openBook(book: BookRecord, autoStartTts: Boolean = false) {
         openBookJob?.cancel()
-        // Yield 100% of SAF disk I/O to book opening
+        loadChapterJob?.cancel()
         coverExtractionJob?.cancel()
-        loadedTtsBookId = null
+        loadedTtsKey = null
         ttsController.clearQueue()
-        // Drop previous book's PDF bitmaps if switching books
         if (_activeBook.value?.id != book.id) {
             BookEngine.clearPdfBitmaps()
         }
         _activeBook.value = book
         _activeBookContent.value = null
+        _activeChapterContent.value = null
+        _activeChapterIndex.value = book.currentChapter.coerceAtLeast(0)
+        _pendingJumpParagraph.value = null
         _isContentLoading.value = true
+        _isChapterLoading.value = false
+
         sessionStartMillis = System.currentTimeMillis()
         sessionStartPage = book.currentPage
         sessionLatestPage = book.currentPage
+        sessionLatestChapter = book.currentChapter.coerceAtLeast(0)
+        sessionLatestChapterTitle = book.chapterTitle
+
         openBookJob = viewModelScope.launch {
             val content = try {
-                withTimeout(30_000L) {
+                withTimeout(25_000L) {
                     BookEngine.loadBookContent(appContext, book)
                 }
-            } catch (e: TimeoutCancellationException) {
+            } catch (_: TimeoutCancellationException) {
                 ParsedBookContent(
                     title = book.title,
                     author = book.author,
                     chapters = emptyList(),
                     isError = true,
-                    errorMessage = "Waktu muat habis karena berkas terlalu besar atau akses penyimpanan lambat. Ketuk Coba Lagi."
+                    errorMessage = "Waktu muat habis. Periksa akses berkas atau coba lagi."
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -301,54 +405,136 @@ class NoctisViewModel @JvmOverloads constructor(
                     errorMessage = "Gagal membuka buku: ${e.localizedMessage ?: "izin berkas dicabut"}."
                 )
             }
+
             _activeBookContent.value = content
             _isContentLoading.value = false
 
             if (!content.isError) {
-                val actualTotal = if (content.isPdf) {
-                    content.pdfPageCount
-                } else {
-                    content.chapters.sumOf { it.paragraphs.size }
-                }.coerceAtLeast(1)
-                sessionTotalPages = actualTotal
-                if (book.id.isNotBlank() && book.totalPages != actualTotal) {
-                    launch {
-                        repository.updateReadingProgress(
-                            bookId = book.id,
-                            currentPage = book.currentPage.coerceIn(0, actualTotal - 1),
-                            totalPages = actualTotal,
-                            currentChapter = book.currentChapter,
-                            chapterTitle = book.chapterTitle
-                        )
+                when {
+                    content.isPdf -> {
+                        sessionTotalPages = content.pdfPageCount.coerceAtLeast(1)
+                        sessionTotalChapters = 1
+                    }
+                    content.isLazyEpub -> {
+                        val totalCh = content.epubChapters.size.coerceAtLeast(1)
+                        val startIdx = content.initialChapterIndex.coerceIn(0, totalCh - 1)
+                        val firstCh = content.initialChapter ?: BookChapter(startIdx, "Bab ${startIdx + 1}", emptyList())
+                        _activeChapterIndex.value = startIdx
+                        _activeChapterContent.value = firstCh
+                        sessionLatestChapter = startIdx
+                        sessionTotalChapters = totalCh
+                        sessionTotalPages = totalCh
+                        sessionLatestChapterTitle = firstCh.title
+                        // Keep initial paragraph inside new single-chapter bounds
+                        if (startIdx != book.currentChapter) {
+                            sessionLatestPage = 0
+                        }
+                        launch {
+                            localStore.updateReadingProgress(
+                                bookId = book.id,
+                                currentPage = sessionLatestPage,
+                                totalPages = firstCh.paragraphs.size.coerceAtLeast(1),
+                                currentChapter = startIdx,
+                                totalChapters = totalCh,
+                                chapterTitle = firstCh.title
+                            )
+                        }
+                    }
+                    else -> {
+                        val totalCh = content.chapters.size.coerceAtLeast(1)
+                        val startIdx = book.currentChapter.coerceIn(0, totalCh - 1)
+                        val firstCh = content.chapters[startIdx]
+                        _activeChapterIndex.value = startIdx
+                        _activeChapterContent.value = firstCh
+                        sessionLatestChapter = startIdx
+                        sessionTotalChapters = totalCh
+                        sessionTotalPages = totalCh
+                        sessionLatestChapterTitle = firstCh.title
+                        launch {
+                            localStore.updateReadingProgress(
+                                bookId = book.id,
+                                currentPage = book.currentPage.coerceIn(0, (firstCh.paragraphs.size - 1).coerceAtLeast(0)),
+                                totalPages = firstCh.paragraphs.size.coerceAtLeast(1),
+                                currentChapter = startIdx,
+                                totalChapters = totalCh,
+                                chapterTitle = firstCh.title
+                            )
+                        }
                     }
                 }
             }
 
             if (autoStartTts && !content.isPdf && !content.isError) {
-                playTtsFrom(book.currentPage)
+                playTtsFrom(sessionLatestPage)
             }
+        }
+    }
+
+    fun loadChapter(chapterIndex: Int, targetParagraph: Int = 0) {
+        val book = _activeBook.value ?: return
+        val content = _activeBookContent.value ?: return
+        if (content.isPdf || content.isError) return
+
+        val totalCh = if (content.isLazyEpub) content.epubChapters.size else content.chapters.size
+        if (totalCh <= 0) return
+        val safeIdx = chapterIndex.coerceIn(0, totalCh - 1)
+
+        if (safeIdx == _activeChapterIndex.value && _activeChapterContent.value != null) {
+            _pendingJumpParagraph.value = targetParagraph.coerceAtLeast(0)
+            return
+        }
+
+        loadChapterJob?.cancel()
+        loadedTtsKey = null
+        ttsController.clearQueue()
+        _isChapterLoading.value = true
+
+        loadChapterJob = viewModelScope.launch {
+            val chapter = if (content.isLazyEpub) {
+                BookEngine.loadEpubChapter(safeIdx)
+                    ?: BookChapter(safeIdx, content.epubChapters.getOrNull(safeIdx)?.title ?: "Bab ${safeIdx + 1}", emptyList())
+            } else {
+                content.chapters.getOrNull(safeIdx)
+                    ?: BookChapter(safeIdx, "Bab ${safeIdx + 1}", emptyList())
+            }
+
+            _activeChapterIndex.value = safeIdx
+            _activeChapterContent.value = chapter
+            _pendingJumpParagraph.value = targetParagraph.coerceIn(0, (chapter.paragraphs.size - 1).coerceAtLeast(0))
+            _isChapterLoading.value = false
+
+            sessionLatestChapter = safeIdx
+            sessionLatestPage = targetParagraph.coerceAtLeast(0)
+            sessionTotalChapters = totalCh
+            sessionTotalPages = chapter.paragraphs.size.coerceAtLeast(1)
+            sessionLatestChapterTitle = chapter.title
+
+            localStore.updateReadingProgress(
+                bookId = book.id,
+                currentPage = sessionLatestPage,
+                totalPages = sessionTotalPages,
+                currentChapter = safeIdx,
+                totalChapters = totalCh,
+                chapterTitle = chapter.title
+            )
         }
     }
 
     private fun ensureTtsQueueLoadedThen(preferredIndex: Int? = null, action: () -> Unit) {
         val book = _activeBook.value ?: return
         val content = _activeBookContent.value ?: return
-        if (content.isPdf || content.isError) return
-        if (loadedTtsBookId == book.id && ttsController.hasQueue()) {
+        val chapter = _activeChapterContent.value ?: return
+        if (content.isPdf || content.isError || chapter.paragraphs.isEmpty()) return
+        val ttsKey = "${book.id}#${chapter.index}"
+        if (loadedTtsKey == ttsKey && ttsController.hasQueue()) {
             action()
             return
         }
-        viewModelScope.launch {
-            val flatParagraphs = withContext(Dispatchers.Default) {
-                content.chapters.flatMap { it.paragraphs }
-            }
-            if (flatParagraphs.isEmpty() || _activeBook.value?.id != book.id) return@launch
-            val startIdx = (preferredIndex ?: sessionLatestPage)
-                .coerceIn(0, flatParagraphs.lastIndex)
-            ttsController.setQueue(flatParagraphs, startIdx)
-            loadedTtsBookId = book.id
-            action()
-        }
+        val startIdx = (preferredIndex ?: sessionLatestPage)
+            .coerceIn(0, chapter.paragraphs.lastIndex)
+        ttsController.setQueue(chapter.paragraphs, startIdx)
+        loadedTtsKey = ttsKey
+        action()
     }
 
     fun toggleTts() {
@@ -365,13 +551,15 @@ class NoctisViewModel @JvmOverloads constructor(
 
     fun closeBook() {
         openBookJob?.cancel()
+        loadChapterJob?.cancel()
         aiJob?.cancel()
         progressDebounceJob?.cancel()
-        loadedTtsBookId = null
+        loadedTtsKey = null
         ttsController.clearQueue()
         BookEngine.clearPdfBitmaps()
         viewModelScope.launch {
             BookEngine.releasePdfSession()
+            BookEngine.releaseEpubSession()
         }
         val book = _activeBook.value
         val startMs = sessionStartMillis
@@ -379,24 +567,27 @@ class NoctisViewModel @JvmOverloads constructor(
             val pageToFlush = sessionLatestPage
             val totalToFlush = sessionTotalPages.coerceAtLeast(1)
             val chToFlush = sessionLatestChapter
+            val totalChToFlush = sessionTotalChapters.coerceAtLeast(1)
             val chTitleToFlush = sessionLatestChapterTitle
             hasPendingProgressFlush = false
             viewModelScope.launch {
-                repository.updateReadingProgress(
+                localStore.updateReadingProgress(
                     bookId = book.id,
                     currentPage = pageToFlush,
                     totalPages = totalToFlush,
                     currentChapter = chToFlush,
+                    totalChapters = totalChToFlush,
                     chapterTitle = chTitleToFlush
                 )
             }
         }
         if (book != null && startMs > 0L) {
             val durationSec = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
-            val pagesDelta = kotlin.math.abs(sessionLatestPage - sessionStartPage).coerceAtLeast(if (durationSec >= 20) 1 else 0)
+            val pagesDelta = kotlin.math.abs(sessionLatestPage - sessionStartPage)
+                .coerceAtLeast(if (durationSec >= 20) 1 else 0)
             if (durationSec >= 10) {
                 viewModelScope.launch {
-                    repository.logReadingSession(
+                    localStore.logSession(
                         bookId = book.id,
                         bookTitle = book.title,
                         category = book.category,
@@ -411,6 +602,9 @@ class NoctisViewModel @JvmOverloads constructor(
         hasPendingProgressFlush = false
         _activeBook.value = null
         _activeBookContent.value = null
+        _activeChapterContent.value = null
+        _pendingJumpParagraph.value = null
+        _isChapterLoading.value = false
         _aiState.value = AiUiState.Idle
     }
 
@@ -419,25 +613,27 @@ class NoctisViewModel @JvmOverloads constructor(
         currentPage: Int,
         totalPages: Int,
         currentChapter: Int,
+        totalChapters: Int,
         chapterTitle: String
     ) {
         sessionLatestPage = currentPage
         val safeTotal = totalPages.coerceAtLeast(1)
+        val safeTotalCh = totalChapters.coerceAtLeast(1)
         sessionTotalPages = safeTotal
         sessionLatestChapter = currentChapter
+        sessionTotalChapters = safeTotalCh
         sessionLatestChapterTitle = chapterTitle
         hasPendingProgressFlush = true
-        // NOTE: Do NOT mutate _activeBook on every scroll pixel (prevents ReaderScreen recomposition jank).
-        // Progress is debounced & persisted straight to Firestore.
         progressDebounceJob?.cancel()
         progressDebounceJob = viewModelScope.launch {
-            delay(1400L)
+            delay(800L)
             hasPendingProgressFlush = false
-            repository.updateReadingProgress(
+            localStore.updateReadingProgress(
                 bookId = book.id,
                 currentPage = currentPage,
                 totalPages = safeTotal,
                 currentChapter = currentChapter,
+                totalChapters = safeTotalCh,
                 chapterTitle = chapterTitle
             )
         }
@@ -445,22 +641,17 @@ class NoctisViewModel @JvmOverloads constructor(
 
     fun toggleFavorite(book: BookRecord) {
         viewModelScope.launch {
-            val result = repository.toggleFavorite(book.id, !book.favorite)
-            if (result.isFailure) {
-                _syncMessage.value = "Gagal memperbarui status favorit."
-            }
+            localStore.toggleFavorite(book.id)
         }
     }
 
     fun markBookStatus(book: BookRecord, status: ReadingStatus) {
         viewModelScope.launch {
-            val res = repository.markBookStatus(book.id, status, book.totalPages)
-            if (res.isSuccess) {
-                _syncMessage.value = when (status) {
-                    ReadingStatus.FINISHED -> "\"${book.title}\" ditandai selesai."
-                    ReadingStatus.READING -> "\"${book.title}\" dipindahkan ke sedang dibaca."
-                    ReadingStatus.WANT_TO_READ -> "\"${book.title}\" dipindahkan ke daftar baca."
-                }
+            localStore.markStatus(book.id, status)
+            _syncMessage.value = when (status) {
+                ReadingStatus.FINISHED -> "\"${book.title}\" ditandai selesai."
+                ReadingStatus.READING -> "\"${book.title}\" dipindahkan ke sedang dibaca."
+                ReadingStatus.WANT_TO_READ -> "\"${book.title}\" dipindahkan ke daftar baca."
             }
         }
     }
@@ -470,10 +661,8 @@ class NoctisViewModel @JvmOverloads constructor(
             closeBook()
         }
         viewModelScope.launch {
-            val res = repository.deleteBook(book.id)
-            if (res.isSuccess) {
-                _syncMessage.value = "\"${book.title}\" dihapus dari perpustakaan."
-            }
+            localStore.deleteBook(book.id)
+            _syncMessage.value = "\"${book.title}\" dihapus dari daftar (file asli tetap aman)."
         }
     }
 
@@ -496,12 +685,12 @@ class NoctisViewModel @JvmOverloads constructor(
                 val (folderName, discovered) = BookEngine.scanFolderTree(appContext, treeUri)
                 val records = discovered.map { item ->
                     val categoryLabel = when (item.extension) {
-                        "pdf" -> "Dokumen PDF"
-                        "epub" -> "Koleksi ePub"
-                        "txt", "md" -> "Catatan & Teks"
-                        "fb2" -> "Koleksi FB2"
-                        "html", "htm" -> "Artikel HTML"
-                        else -> "Koleksi Digital"
+                        "pdf" -> "PDF"
+                        "epub" -> "ePub"
+                        "txt", "md" -> "Teks"
+                        "fb2" -> "FB2"
+                        "html", "htm" -> "HTML"
+                        else -> "Buku"
                     }
                     BookRecord(
                         title = item.title,
@@ -515,8 +704,8 @@ class NoctisViewModel @JvmOverloads constructor(
                         totalPages = 1
                     )
                 }
-                val imported = repository.upsertLocalBooksBatch(records).getOrDefault(0)
-                repository.saveScannedFolder(
+                val imported = localStore.upsertBooks(records)
+                localStore.saveFolder(
                     displayName = folderName,
                     treeUri = treeUri.toString(),
                     bookCount = imported
@@ -525,16 +714,13 @@ class NoctisViewModel @JvmOverloads constructor(
                     isScanning = false,
                     discoveredCount = imported,
                     message = if (imported > 0) {
-                        "Ditemukan & disinkronkan $imported buku dari \"$folderName\"."
+                        "$imported buku dari \"$folderName\" siap dibaca."
                     } else {
-                        "Tidak ada file buku yang didukung (.epub, .pdf, .txt, .md, .html, .fb2) di \"$folderName\"."
+                        "Tidak ada file buku (.epub, .pdf, .txt, .md, .html, .fb2) di \"$folderName\"."
                     }
                 )
-                // Extract original covers in background after books appear in UI
-                coverExtractionJob?.cancel()
-                coverExtractionJob = launch {
-                    discovered.forEach { BookEngine.ensureCoverForDiscovered(appContext, it) }
-                }
+                _syncMessage.value = _scanStatus.value.message
+                scheduleCoverExtraction(discovered)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -543,6 +729,7 @@ class NoctisViewModel @JvmOverloads constructor(
                     isScanning = false,
                     message = "Gagal memindai folder: ${e.localizedMessage ?: "akses ditolak"}"
                 )
+                _syncMessage.value = _scanStatus.value.message
             }
         }
     }
@@ -554,15 +741,15 @@ class NoctisViewModel @JvmOverloads constructor(
 
     fun removeFolder(folder: ScannedFolder) {
         viewModelScope.launch {
-            repository.deleteFolder(folder.id)
+            localStore.deleteFolder(folder.id)
         }
     }
 
     fun importDocuments(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            _scanStatus.value = ScanStatus(isScanning = true, message = "Mengimpor ${uris.size} dokumen…")
-            val discoveredList = mutableListOf<com.example.data.DiscoveredLocalBook>()
+            _scanStatus.value = ScanStatus(isScanning = true, message = "Menambahkan ${uris.size} dokumen…")
+            val discoveredList = mutableListOf<DiscoveredLocalBook>()
             val records = mutableListOf<BookRecord>()
             for (uri in uris) {
                 try {
@@ -575,12 +762,12 @@ class NoctisViewModel @JvmOverloads constructor(
                 val info = BookEngine.inspectSingleDocument(appContext, uri) ?: continue
                 discoveredList.add(info)
                 val categoryLabel = when (info.extension) {
-                    "pdf" -> "Dokumen PDF"
-                    "epub" -> "Koleksi ePub"
-                    "txt", "md" -> "Catatan & Teks"
-                    "fb2" -> "Koleksi FB2"
-                    "html", "htm" -> "Artikel HTML"
-                    else -> "Koleksi Digital"
+                    "pdf" -> "PDF"
+                    "epub" -> "ePub"
+                    "txt", "md" -> "Teks"
+                    "fb2" -> "FB2"
+                    "html", "htm" -> "HTML"
+                    else -> "Buku"
                 }
                 records.add(
                     BookRecord(
@@ -596,20 +783,18 @@ class NoctisViewModel @JvmOverloads constructor(
                     )
                 )
             }
-            val imported = repository.upsertLocalBooksBatch(records).getOrDefault(0)
+            val imported = localStore.upsertBooks(records)
             _scanStatus.value = ScanStatus(
                 isScanning = false,
                 discoveredCount = imported,
                 message = if (imported > 0) {
-                    "$imported buku berhasil ditambahkan ke perpustakaan."
+                    "$imported buku siap dibaca."
                 } else {
                     "Format file belum didukung. Gunakan .epub, .pdf, .txt, .md, .html, atau .fb2."
                 }
             )
-            coverExtractionJob?.cancel()
-            coverExtractionJob = launch {
-                discoveredList.forEach { BookEngine.ensureCoverForDiscovered(appContext, it) }
-            }
+            _syncMessage.value = _scanStatus.value.message
+            scheduleCoverExtraction(discoveredList)
         }
     }
 
@@ -624,27 +809,25 @@ class NoctisViewModel @JvmOverloads constructor(
         color: HighlightColorKey = HighlightColorKey.GOLD
     ) {
         viewModelScope.launch {
-            val res = repository.addAnnotation(
-                bookId = bookId,
-                bookTitle = bookTitle,
-                chapterTitle = chapterTitle,
-                pageNumber = pageNumber,
-                excerpt = excerpt,
-                note = note,
-                category = category,
-                highlightColor = color
+            localStore.addAnnotation(
+                AnnotationRecord(
+                    bookId = bookId,
+                    bookTitle = bookTitle,
+                    chapterTitle = chapterTitle,
+                    pageNumber = pageNumber,
+                    excerpt = excerpt.trim().take(2000),
+                    note = note.trim().take(2000),
+                    category = category.name,
+                    highlightColor = color.name
+                )
             )
-            _syncMessage.value = if (res.isSuccess) {
-                "Anotasi tersimpan ke cloud."
-            } else {
-                "Gagal menyimpan anotasi."
-            }
+            _syncMessage.value = "Anotasi tersimpan di perangkat."
         }
     }
 
     fun deleteAnnotation(id: String) {
         viewModelScope.launch {
-            repository.deleteAnnotation(id)
+            localStore.deleteAnnotation(id)
         }
     }
 
@@ -663,13 +846,11 @@ class NoctisViewModel @JvmOverloads constructor(
                     excerpt = excerpt
                 )
                 _aiState.value = AiUiState.AnnotationSuccess(excerpt = excerpt, result = result)
-            } catch (e: TimeoutCancellationException) {
-                Log.e("NoctisAI", "AI auto-annotation timed out", e)
+            } catch (_: TimeoutCancellationException) {
                 _aiState.value = AiUiState.Error("Waktu tunggu AI habis. Periksa koneksi lalu coba lagi.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("NoctisAI", "AI auto-annotation failed", e)
                 _aiState.value = AiUiState.Error(e.localizedMessage ?: "Gagal membuat anotasi AI.")
             }
         }
@@ -699,33 +880,31 @@ class NoctisViewModel @JvmOverloads constructor(
                 } else {
                     _aiState.value = AiUiState.Error("AI tidak menghasilkan ringkasan.")
                 }
-            } catch (e: TimeoutCancellationException) {
-                Log.e("NoctisAI", "Chapter summary timed out", e)
+            } catch (_: TimeoutCancellationException) {
                 _aiState.value = AiUiState.Error("Waktu tunggu ringkasan AI habis. Silakan coba kembali.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("NoctisAI", "Chapter summary failed", e)
                 _aiState.value = AiUiState.Error(e.localizedMessage ?: "Gagal meringkas bab dengan AI.")
             }
         }
     }
 
     fun updatePreferences(transform: (ReaderPreferences) -> ReaderPreferences) {
-        val next = transform(preferencesState.value)
         viewModelScope.launch {
-            repository.savePreferences(next)
+            localStore.updatePreferences(transform)
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        Firebase.auth.removeAuthStateListener(authStateListener)
         aiJob?.cancel()
         ttsController.release()
         BookEngine.clearPdfBitmaps()
-        // viewModelScope is already cancelled in onCleared(); release PDF session on an independent IO scope.
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             BookEngine.releasePdfSession()
+            BookEngine.releaseEpubSession()
         }
     }
 }

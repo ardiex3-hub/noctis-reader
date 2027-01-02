@@ -12,9 +12,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -30,12 +33,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.BarChart
-import androidx.compose.material.icons.outlined.LocalLibrary
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.BarChart
-import androidx.compose.material.icons.rounded.LocalLibrary
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -52,10 +53,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,11 +77,11 @@ import com.example.data.BookEngine
 import com.example.data.DataUiState
 import com.example.data.RefreshRateMode
 import com.example.data.configureAppCheck
+import com.example.data.onGoogleSignInClicked
 import com.example.data.signOutUser
 import com.example.ui.NoctisViewModel
+import com.example.ui.components.NoctisLuxurySplash
 import com.example.ui.screens.AnnotationsScreen
-import com.example.ui.screens.AuthScreen
-import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ReaderScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShelfScreen
@@ -95,9 +94,7 @@ import com.example.ui.theme.ObsidianBlack
 import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.WarmGoldBright
 import com.example.ui.theme.WarmIvory
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -107,8 +104,7 @@ private enum class NoctisTab(
     val inactiveIcon: ImageVector,
     val testTag: String
 ) {
-    SHELF(R.string.nav_shelf, Icons.Rounded.AutoStories, Icons.Outlined.AutoStories, "tab_shelf"),
-    LIBRARY(R.string.nav_library, Icons.Rounded.LocalLibrary, Icons.Outlined.LocalLibrary, "tab_library"),
+    HOME(R.string.nav_shelf, Icons.Rounded.AutoStories, Icons.Outlined.AutoStories, "tab_shelf"),
     ANNOTATIONS(R.string.nav_annotations, Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, "tab_annotations"),
     STATS(R.string.nav_stats, Icons.Rounded.BarChart, Icons.Outlined.BarChart, "tab_stats"),
     SETTINGS(R.string.nav_settings, Icons.Rounded.Person, Icons.Outlined.Person, "tab_settings")
@@ -122,10 +118,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
 
-        // STEP 2: Detect display modes & default to adaptive high refresh rate (prefers 120Hz, adapts to 90Hz)
         supportedRefreshRatesHz = querySupportedRefreshRates()
         activeRefreshRateHz = applyRefreshRateMode(RefreshRateMode.AUTO)
 
@@ -177,14 +171,7 @@ class MainActivity : ComponentActivity() {
             }.ifEmpty { listOf(currentMode) }
 
             val targetMode = when (mode) {
-                RefreshRateMode.AUTO -> {
-                    // Automatically prefer 120Hz; adaptively select 90Hz if available; else highest native rate
-                    matchingModes.filter { it.refreshRate >= 110f }.minByOrNull { abs(it.refreshRate - 120f) }
-                        ?: matchingModes.filter { it.refreshRate >= 85f }.minByOrNull { abs(it.refreshRate - 90f) }
-                        ?: matchingModes.maxByOrNull { it.refreshRate }
-                        ?: currentMode
-                }
-                RefreshRateMode.HZ_120 -> {
+                RefreshRateMode.AUTO, RefreshRateMode.HZ_120 -> {
                     matchingModes.filter { it.refreshRate >= 110f }.minByOrNull { abs(it.refreshRate - 120f) }
                         ?: matchingModes.filter { it.refreshRate >= 85f }.minByOrNull { abs(it.refreshRate - 90f) }
                         ?: matchingModes.maxByOrNull { it.refreshRate }
@@ -218,41 +205,54 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Instant local-first startup: zero forced login wall, zero waiting for cloud!
+ */
 @Composable
 private fun NoctisRoot(
     initialRefreshRateHz: Int,
     supportedRefreshRatesHz: List<Int>,
     onApplyRefreshRateMode: (RefreshRateMode) -> Int
 ) {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
+    val app = LocalContext.current.applicationContext as Application
+    val vm: NoctisViewModel = viewModel(
+        key = "local_noctis",
+        factory = viewModelFactory {
+            initializer { NoctisViewModel(app) }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
-    }
+    )
+    val booksState by vm.booksState.collectAsStateWithLifecycle()
+    val isAppReady = booksState !is DataUiState.Loading
 
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
-    } else {
-        val uid = user.uid
-        val app = LocalContext.current.applicationContext as Application
-        key(uid) {
-            val vm: NoctisViewModel = viewModel(
-                key = uid,
-                factory = viewModelFactory {
-                    initializer { NoctisViewModel(app) }
-                }
-            )
+    // Splash plays once per cold launch and is completely removed from composition once exited
+    var showSplash by rememberSaveable { mutableStateOf(true) }
+    var mountMainShell by rememberSaveable { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxSize().background(ObsidianBlack)) {
+        if (mountMainShell || !showSplash) {
             MainAppShell(
                 viewModel = vm,
-                userName = user.displayName ?: "Pembaca",
-                userEmail = user.email ?: "",
                 initialRefreshRateHz = initialRefreshRateHz,
                 supportedRefreshRatesHz = supportedRefreshRatesHz,
                 onApplyRefreshRateMode = onApplyRefreshRateMode
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showSplash,
+            enter = fadeIn(tween(0)),
+            exit = fadeOut(tween(420, easing = FastOutSlowInEasing)) +
+                scaleOut(
+                    targetScale = 1.035f,
+                    animationSpec = tween(420, easing = FastOutSlowInEasing)
+                )
+        ) {
+            NoctisLuxurySplash(
+                isAppReady = isAppReady,
+                onFinished = {
+                    mountMainShell = true
+                    showSplash = false
+                }
             )
         }
     }
@@ -261,8 +261,6 @@ private fun NoctisRoot(
 @Composable
 private fun MainAppShell(
     viewModel: NoctisViewModel,
-    userName: String,
-    userEmail: String,
     initialRefreshRateHz: Int,
     supportedRefreshRatesHz: List<Int>,
     onApplyRefreshRateMode: (RefreshRateMode) -> Int
@@ -271,9 +269,10 @@ private fun MainAppShell(
     val scope = rememberCoroutineScope()
     val credentialManager = remember { CredentialManager.create(context) }
 
-    var activeTab by rememberSaveable { mutableStateOf(NoctisTab.SHELF) }
+    var activeTab by rememberSaveable { mutableStateOf(NoctisTab.HOME) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val cloudUser by viewModel.cloudUser.collectAsStateWithLifecycle()
     val booksState by viewModel.booksState.collectAsStateWithLifecycle()
     val annotationsState by viewModel.annotationsState.collectAsStateWithLifecycle()
     val sessionsState by viewModel.sessionsState.collectAsStateWithLifecycle()
@@ -283,10 +282,15 @@ private fun MainAppShell(
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
     val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
     val activeBookContent by viewModel.activeBookContent.collectAsStateWithLifecycle()
+    val activeChapterIndex by viewModel.activeChapterIndex.collectAsStateWithLifecycle()
+    val activeChapterContent by viewModel.activeChapterContent.collectAsStateWithLifecycle()
+    val isChapterLoading by viewModel.isChapterLoading.collectAsStateWithLifecycle()
+    val pendingJumpParagraph by viewModel.pendingJumpParagraph.collectAsStateWithLifecycle()
     val isContentLoading by viewModel.isContentLoading.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
     val syncMessage by viewModel.syncMessage.collectAsStateWithLifecycle()
     val isSyncingNow by viewModel.isSyncingNow.collectAsStateWithLifecycle()
+    val coverVersion by viewModel.coverVersion.collectAsStateWithLifecycle()
 
     val books = (booksState as? DataUiState.Success)?.data.orEmpty()
     val allAnnotations = (annotationsState as? DataUiState.Success)?.data.orEmpty()
@@ -316,21 +320,30 @@ private fun MainAppShell(
         }
     }
 
-    // Play-Policy compliant SAF Folder Scanner & File Importer (zero broad storage permissions)
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
-        if (treeUri != null) {
-            viewModel.scanSafFolder(treeUri)
-        }
+        if (treeUri != null) viewModel.scanSafFolder(treeUri)
     }
 
     val documentPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.importDocuments(uris)
-        }
+        if (uris.isNotEmpty()) viewModel.importDocuments(uris)
+    }
+
+    val launchImportFiles: () -> Unit = {
+        documentPickerLauncher.launch(
+            arrayOf(
+                "application/epub+zip",
+                "application/pdf",
+                "text/plain",
+                "text/html",
+                "text/markdown",
+                "application/octet-stream",
+                "*/*"
+            )
+        )
     }
 
     val openBook = activeBook
@@ -341,6 +354,10 @@ private fun MainAppShell(
         ReaderScreen(
             book = openBook,
             content = activeBookContent,
+            activeChapterIndex = activeChapterIndex,
+            activeChapter = activeChapterContent,
+            isChapterLoading = isChapterLoading,
+            pendingJumpParagraph = pendingJumpParagraph,
             isLoading = isContentLoading,
             bookAnnotations = currentBookAnnotations,
             preferences = preferences,
@@ -348,12 +365,14 @@ private fun MainAppShell(
             aiState = aiState,
             onClose = { viewModel.closeBook() },
             onRetryLoad = { viewModel.openBook(openBook, false) },
+            onSelectChapter = { chIdx, pIdx -> viewModel.loadChapter(chIdx, pIdx) },
+            onConsumePendingJump = { viewModel.consumePendingJumpParagraph() },
             onOpenApiKeySettings = {
                 viewModel.closeBook()
                 activeTab = NoctisTab.SETTINGS
             },
-            onPositionChanged = { page, total, chapter, title ->
-                viewModel.onReadingPositionChanged(openBook, page, total, chapter, title)
+            onPositionChanged = { page, total, chapter, totalChapters, title ->
+                viewModel.onReadingPositionChanged(openBook, page, total, chapter, totalChapters, title)
             },
             onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
             onTtsToggle = { viewModel.toggleTts() },
@@ -471,45 +490,19 @@ private fun MainAppShell(
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                     AnimatedContent(
                         targetState = activeTab,
-                        transitionSpec = {
-                            fadeIn(tween(220)) togetherWith fadeOut(tween(180))
-                        },
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
                         label = "tab_crossfade"
                     ) { tab ->
                         when (tab) {
-                            NoctisTab.SHELF -> ShelfScreen(
-                                userName = userName,
+                            NoctisTab.HOME -> ShelfScreen(
                                 booksState = booksState,
-                                isSyncing = isSyncingNow || scanStatus.isScanning,
-                                onManualSync = { viewModel.triggerManualSync() },
+                                scanStatus = scanStatus,
+                                coverVersion = coverVersion,
                                 onScanFolderClick = { folderPickerLauncher.launch(null) },
+                                onImportFilesClick = launchImportFiles,
                                 onOpenBook = { book, autoTts -> viewModel.openBook(book, autoTts) },
                                 onToggleFavorite = { viewModel.toggleFavorite(it) },
                                 onMarkStatus = { book, st -> viewModel.markBookStatus(book, st) },
-                                onDeleteBook = { viewModel.deleteBook(it) },
-                                onOpenStats = { activeTab = NoctisTab.STATS }
-                            )
-                            NoctisTab.LIBRARY -> LibraryScreen(
-                                booksState = booksState,
-                                foldersState = foldersState,
-                                scanStatus = scanStatus,
-                                onScanFolderClick = { folderPickerLauncher.launch(null) },
-                                onImportFilesClick = {
-                                    documentPickerLauncher.launch(
-                                        arrayOf(
-                                            "application/epub+zip",
-                                            "application/pdf",
-                                            "text/plain",
-                                            "text/html",
-                                            "text/markdown",
-                                            "application/octet-stream",
-                                            "*/*"
-                                        )
-                                    )
-                                },
-                                onRescanFolder = { viewModel.rescanSavedFolder(it) },
-                                onRemoveFolder = { viewModel.removeFolder(it) },
-                                onOpenBook = { viewModel.openBook(it, false) },
                                 onDeleteBook = { viewModel.deleteBook(it) }
                             )
                             NoctisTab.ANNOTATIONS -> AnnotationsScreen(
@@ -537,8 +530,10 @@ private fun MainAppShell(
                                 }
                             )
                             NoctisTab.SETTINGS -> SettingsScreen(
-                                userName = userName,
-                                userEmail = userEmail,
+                                isCloudSignedIn = cloudUser != null,
+                                userName = cloudUser?.displayName.orEmpty(),
+                                userEmail = cloudUser?.email.orEmpty(),
+                                isSyncing = isSyncingNow,
                                 activeRefreshRateHz = activeRefreshRateHz,
                                 supportedRefreshRatesHz = supportedRefreshRatesHz,
                                 selectedRefreshRateMode = refreshRateMode,
@@ -551,12 +546,26 @@ private fun MainAppShell(
                                 onSaveGeminiApiKey = { key -> viewModel.saveCustomGeminiApiKey(key) },
                                 onTestGeminiApiKey = { key -> viewModel.testCustomGeminiApiKey(key) },
                                 onUpdatePreferences = { transform -> viewModel.updatePreferences(transform) },
-                                onManualSync = { viewModel.triggerManualSync() },
+                                onSignInCloud = {
+                                    onGoogleSignInClicked(
+                                        context = context,
+                                        credentialManager = credentialManager,
+                                        onAuthSuccess = {
+                                            viewModel.syncWithCloudOptional()
+                                        },
+                                        onAuthError = { errMsg ->
+                                            scope.launch { snackbarHostState.showSnackbar(errMsg) }
+                                        },
+                                        scope = scope
+                                    )
+                                },
+                                onManualSync = { viewModel.syncWithCloudOptional() },
                                 onScanFolderClick = { folderPickerLauncher.launch(null) },
+                                onRescanFolder = { viewModel.rescanSavedFolder(it) },
+                                onRemoveFolder = { viewModel.removeFolder(it) },
                                 cacheSizeBytes = cacheSizeBytes,
                                 onClearCache = { viewModel.clearBookCache() },
                                 onSignOut = {
-                                    viewModel.ttsController.pause()
                                     signOutUser(credentialManager, scope)
                                 }
                             )

@@ -578,6 +578,44 @@ class NoctisRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    suspend fun fetchRemoteSnapshotOnce(): Result<RemoteCloudSnapshot> {
+        return try {
+            val uid = requireUserId()
+            val userDoc = db.collection("users").document(uid)
+            val booksSnap = userDoc.collection("books").get().await()
+            val annsSnap = userDoc.collection("annotations").get().await()
+            val sessSnap = userDoc.collection("readingSessions").get().await()
+            val fldSnap = userDoc.collection("folders").get().await()
+            val prefsSnap = userDoc.collection("preferences").document("reader").get().await()
+
+            val books = booksSnap.toObjects(
+                BookRecord::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ).filter { it.bundledKey.isBlank() && !it.id.startsWith("bundled_") }
+            val anns = annsSnap.toObjects(
+                AnnotationRecord::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            val sess = sessSnap.toObjects(
+                ReadingSession::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            val folders = fldSnap.toObjects(
+                ScannedFolder::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            val prefs = prefsSnap.toObject(
+                ReaderPreferences::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            Result.success(RemoteCloudSnapshot(books, anns, sess, folders, prefs))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun sanitizeDocId(raw: String): String {
         val cleaned = raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
             .replace(Regex("_+"), "_")
@@ -586,3 +624,12 @@ class NoctisRepository(private val db: FirebaseFirestore) {
         return if (cleaned.isNotEmpty()) "bk_$cleaned" else "bk_${System.currentTimeMillis()}"
     }
 }
+
+data class RemoteCloudSnapshot(
+    val books: List<BookRecord>,
+    val annotations: List<AnnotationRecord>,
+    val sessions: List<ReadingSession>,
+    val folders: List<ScannedFolder>,
+    val preferences: ReaderPreferences?
+)
+

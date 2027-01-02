@@ -68,7 +68,7 @@ import com.example.data.BookRecord
 import com.example.data.DataUiState
 import com.example.data.ScannedFolder
 import com.example.ui.ScanStatus
-import com.example.ui.components.HardcoverBook3D
+import com.example.ui.components.FlatBookCover
 import com.example.ui.components.NoctisConfirmDialog
 import com.example.ui.components.NoctisEmptyStateCard
 import com.example.ui.theme.AntiqueBronze
@@ -442,11 +442,10 @@ fun LibraryScreen(
                                     modifier = Modifier.padding(14.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    HardcoverBook3D(
+                                    FlatBookCover(
                                         book = book,
-                                        width = 96.dp,
-                                        height = 140.dp,
-                                        tiltYDegrees = -8f,
+                                        width = 92.dp,
+                                        height = 132.dp,
                                         onClick = { onOpenBook(book) }
                                     )
                                     Spacer(Modifier.height(10.dp))
@@ -533,11 +532,10 @@ private fun LibraryBookListRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            HardcoverBook3D(
+            FlatBookCover(
                 book = book,
-                width = 56.dp,
-                height = 82.dp,
-                tiltYDegrees = -9f,
+                width = 52.dp,
+                height = 74.dp,
                 onClick = onOpen
             )
             Column(modifier = Modifier.weight(1f)) {

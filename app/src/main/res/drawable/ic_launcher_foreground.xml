@@ -1,8 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/ic_noctis_emblem"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="1.02"
+        android:scaleY="1.02">
+        <path
+            android:fillColor="#EFE6D5"
+            android:pathData="M 51.39,31.05 A 16.40,16.40 0 1,0 71.17,54.13 A 15.20,15.20 0 0,1 51.39,31.05 Z" />
+        <path
+            android:fillColor="#EFE6D5"
+            android:pathData="M 52.7,70.2 C 45.6,65.0 37.2,64.2 29.8,66.3 C 28.8,66.6 28.2,67.5 28.2,68.5 L 28.2,71.5 C 28.2,72.5 29.1,73.1 30.1,72.8 C 37.4,70.8 45.4,71.6 52.7,76.6 Z" />
+        <path
+            android:fillColor="#EFE6D5"
+            android:pathData="M 55.3,70.2 C 62.4,65.0 70.8,64.2 78.2,66.3 C 79.2,66.6 79.8,67.5 79.8,68.5 L 79.8,71.5 C 79.8,72.5 78.9,73.1 77.9,72.8 C 70.6,70.8 62.6,71.6 55.3,76.6 Z" />
+    </group>
+</vector>

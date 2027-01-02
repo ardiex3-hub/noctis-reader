@@ -203,6 +203,12 @@ data class BookChapter(
     val paragraphs: List<String>
 )
 
+data class EpubChapterRef(
+    val index: Int,
+    val title: String,
+    val entryName: String
+)
+
 data class ParsedBookContent(
     val title: String,
     val author: String,
@@ -210,6 +216,10 @@ data class ParsedBookContent(
     val isPdf: Boolean = false,
     val pdfPageCount: Int = 0,
     val pdfAspectRatios: List<Float> = emptyList(),
+    val isLazyEpub: Boolean = false,
+    val epubChapters: List<EpubChapterRef> = emptyList(),
+    val initialChapterIndex: Int = 0,
+    val initialChapter: BookChapter? = null,
     val isError: Boolean = false,
     val errorMessage: String = ""
 )

@@ -103,7 +103,8 @@ data class InBookSearchMatch(
     val chapterTitle: String,
     val snippet: String,
     val matchStartInSnippet: Int,
-    val matchEndInSnippet: Int
+    val matchEndInSnippet: Int,
+    val chapterIndex: Int = 0
 )
 
 data class InBookSearchResult(
@@ -455,7 +456,11 @@ private fun ChapterJumpList(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "${item.paragraphCount} paragraf · ${item.progressPercent}%",
+                            text = if (item.paragraphCount > 0) {
+                                "${item.paragraphCount} paragraf · ${item.progressPercent}%"
+                            } else {
+                                "Bab ${item.chapterIndex + 1} · ${item.progressPercent}%"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.textSecondary
                         )

@@ -11,18 +11,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.3.1'
+          cache-provider: basic
 
       - name: Configure Android SDK and accept licenses
         run: |
@@ -68,7 +69,7 @@ jobs:
 
       - name: Restore cached debug keystore (fallback if no secret)
         if: env.HAS_KEYSTORE_SOURCE != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: debug.keystore
           key: noctis-debug-keystore-v1
@@ -107,7 +108,7 @@ jobs:
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload Noctis APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Noctis-Debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk

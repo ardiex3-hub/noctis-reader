@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,37 +21,32 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.MenuBook
-import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,358 +54,463 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
-import com.example.data.BookFormat
 import com.example.data.BookRecord
 import com.example.data.DataUiState
 import com.example.data.ReadingStatus
-import com.example.ui.components.CloudSyncPill
-import com.example.ui.components.HardcoverBook3D
+import com.example.ui.ScanStatus
+import com.example.ui.components.FlatBookCover
 import com.example.ui.components.NoctisConfirmDialog
-import com.example.ui.components.NoctisEmptyStateCard
-import com.example.ui.components.WalnutShelfLedge
-import com.example.ui.theme.AntiqueBronze
 import com.example.ui.theme.ChampagneGold
-import com.example.ui.theme.CrimsonError
-import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.GoldContainer
 import com.example.ui.theme.MutedParchment
 import com.example.ui.theme.ObsidianBlack
 import com.example.ui.theme.PlayfairDisplayFontFamily
+import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.SubtleTaupe
-import com.example.ui.theme.WalnutDark
 import com.example.ui.theme.WarmGoldBright
 import com.example.ui.theme.WarmIvory
 import kotlin.math.roundToInt
 
-private enum class ShelfFilter(val label: String) {
+private enum class HomeFilter(val label: String) {
     ALL("Semua"),
     READING("Dibaca"),
     FAVORITE("Favorit"),
-    EPUB("ePub & Teks"),
+    EPUB("ePub"),
     PDF("PDF")
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val HairlineBorder = Color(0x14FFFFFF)
+private val CardSurfaceElevated = Color(0xFF151923)
+private val FlatCardShape = RoundedCornerShape(14.dp)
+private val FilterPillShape = RoundedCornerShape(50)
+
+/**
+ * Ultra-fast, zero-lag flat Home screen (Beranda):
+ * - Zero 3D bookshelf, zero nested LazyRows, zero per-row disk I/O or cover coroutines.
+ * - First launch is clean & empty with only Pindai Folder and Impor File.
+ */
 @Composable
 fun ShelfScreen(
-    userName: String,
     booksState: DataUiState<List<BookRecord>>,
-    isSyncing: Boolean,
-    onManualSync: () -> Unit,
+    scanStatus: ScanStatus,
+    coverVersion: Int = 0,
     onScanFolderClick: () -> Unit,
+    onImportFilesClick: () -> Unit,
     onOpenBook: (BookRecord, Boolean) -> Unit,
     onToggleFavorite: (BookRecord) -> Unit,
     onMarkStatus: (BookRecord, ReadingStatus) -> Unit,
-    onDeleteBook: (BookRecord) -> Unit,
-    onOpenStats: () -> Unit
+    onDeleteBook: (BookRecord) -> Unit
 ) {
-    var activeFilter by remember { mutableStateOf(ShelfFilter.ALL) }
-    var selectedBook by remember { mutableStateOf<BookRecord?>(null) }
+    val allBooks = (booksState as? DataUiState.Success)?.data.orEmpty()
+    var query by remember { mutableStateOf("") }
+    var activeFilter by remember { mutableStateOf(HomeFilter.ALL) }
     var pendingDeleteBook by remember { mutableStateOf<BookRecord?>(null) }
 
-    val allBooks = (booksState as? DataUiState.Success)?.data.orEmpty()
-    val filteredBooks = remember(allBooks, activeFilter) {
-        when (activeFilter) {
-            ShelfFilter.ALL -> allBooks
-            ShelfFilter.READING -> allBooks.filter { it.parsedStatus == ReadingStatus.READING || it.progressPercent > 0.0 }
-            ShelfFilter.FAVORITE -> allBooks.filter { it.favorite }
-            ShelfFilter.EPUB -> allBooks.filter { it.parsedFormat == BookFormat.EPUB || it.parsedFormat == BookFormat.CLASSIC }
-            ShelfFilter.PDF -> allBooks.filter { it.parsedFormat == BookFormat.PDF }
+    val filteredBooks by remember(allBooks) {
+        derivedStateOf {
+            val q = query.trim()
+            val filter = activeFilter
+            allBooks.filter { book ->
+                val matchFilter = when (filter) {
+                    HomeFilter.ALL -> true
+                    HomeFilter.READING -> book.progressPercent > 0.0 || book.parsedStatus == ReadingStatus.READING
+                    HomeFilter.FAVORITE -> book.favorite
+                    HomeFilter.EPUB -> !book.isPdfFile
+                    HomeFilter.PDF -> book.isPdfFile
+                }
+                if (!matchFilter) return@filter false
+                if (q.isEmpty()) true
+                else book.title.contains(q, ignoreCase = true) ||
+                    book.fileName.contains(q, ignoreCase = true) ||
+                    book.author.contains(q, ignoreCase = true)
+            }
         }
     }
 
-    val byCategory = remember(filteredBooks) {
-        filteredBooks.groupBy { it.category.ifBlank { "Koleksi Umum" } }
+    val continueBook = remember(allBooks) {
+        allBooks.firstOrNull { it.lastReadAt != null || it.progressPercent > 0.0 }
     }
 
-    val heroBook = remember(allBooks) {
-        allBooks.firstOrNull { it.parsedStatus == ReadingStatus.READING } ?: allBooks.firstOrNull()
-    }
-
-    val firstName = remember(userName) {
-        userName.trim().substringBefore(' ').ifBlank { "Pembaca" }
+    val libraryCountLabel = remember(allBooks.size) {
+        when (allBooks.size) {
+            0 -> "Belum ada koleksi"
+            1 -> "1 buku di perangkat"
+            else -> "${allBooks.size} buku di perangkat"
+        }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    0.0f to Color(0xFF141214),
-                    0.28f to ObsidianBlack,
-                    1.0f to ObsidianBlack
-                )
-            )
+            .background(ObsidianBlack)
     ) {
+        if (booksState is DataUiState.Success && allBooks.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 440.dp)
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Surface(
+                    color = CardSurfaceElevated,
+                    shape = RoundedCornerShape(22.dp),
+                    border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.25f)),
+                    modifier = Modifier.size(72.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.CreateNewFolder,
+                            contentDescription = "Folder buku kosong",
+                            tint = ChampagneGold,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(22.dp))
+                Text(
+                    text = "Noctis",
+                    fontFamily = PlayfairDisplayFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 32.sp,
+                    letterSpacing = 0.5.sp,
+                    color = WarmIvory
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Ruang baca offline yang ringan dan tenang. Pilih folder buku di perangkat atau impor berkas satuan.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MutedParchment,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = "EPUB  ·  PDF  ·  TXT  ·  MD  ·  HTML  ·  FB2",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        letterSpacing = 0.9.sp
+                    ),
+                    color = SubtleTaupe,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(30.dp))
+                Button(
+                    onClick = onScanFolderClick,
+                    enabled = !scanStatus.isScanning,
+                    shape = FilterPillShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ChampagneGold,
+                        contentColor = ObsidianBlack
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("home_scan_folder_button")
+                ) {
+                    if (scanStatus.isScanning) {
+                        CircularProgressIndicator(
+                            color = ObsidianBlack,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("Memindai…", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Pindai Folder", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onImportFilesClick,
+                    enabled = !scanStatus.isScanning,
+                    shape = FilterPillShape,
+                    border = BorderStroke(0.9.dp, ChampagneGold.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("home_import_file_button")
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Impor File", color = WarmGoldBright, style = MaterialTheme.typography.titleSmall)
+                }
+                if (scanStatus.message.isNotBlank()) {
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = scanStatus.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedParchment,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            return@Box
+        }
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 820.dp)
+                .widthIn(max = 760.dp)
                 .align(Alignment.TopCenter),
-            contentPadding = PaddingValues(top = 12.dp, bottom = 104.dp)
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Top Editorial Header
-            item {
+            item(key = "header", contentType = "header") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                        .padding(bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "RUANG BACA",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ChampagneGold.copy(alpha = 0.85f),
-                            letterSpacing = 1.6.sp
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "Selamat datang, $firstName",
+                            text = "Noctis",
                             fontFamily = PlayfairDisplayFontFamily,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 25.sp,
-                            color = WarmIvory,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            fontSize = 27.sp,
+                            letterSpacing = 0.3.sp,
+                            color = WarmIvory
+                        )
+                        Text(
+                            text = libraryCountLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SubtleTaupe
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CloudSyncPill(
-                            isSyncing = isSyncing,
-                            label = if (isSyncing) stringResource(R.string.sync_status_syncing) else stringResource(R.string.sync_status_synced),
-                            onClick = onManualSync,
-                            modifier = Modifier.testTag("cloud_sync_pill")
-                        )
-                        Spacer(Modifier.width(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         IconButton(
-                            onClick = onScanFolderClick,
-                            modifier = Modifier.testTag("shelf_scan_folder_button")
+                            onClick = onImportFilesClick,
+                            enabled = !scanStatus.isScanning,
+                            modifier = Modifier.testTag("home_import_icon")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.CreateNewFolder,
-                                contentDescription = "Pindai Folder",
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Impor file",
                                 tint = ChampagneGold
                             )
                         }
-                    }
-                }
-            }
-
-            // Hero Continue Reading Card
-            if (heroBook != null) {
-                item {
-                    ContinueReadingHeroCard(
-                        book = heroBook,
-                        onOpen = { onOpenBook(heroBook, false) },
-                        onListenTts = { onOpenBook(heroBook, true) },
-                        modifier = Modifier
-                            .padding(horizontal = 20.dp, vertical = 10.dp)
-                            .testTag("continue_reading_card")
-                    )
-                }
-            }
-
-            // Filter Chips
-            item {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(ShelfFilter.entries) { filter ->
-                        val selected = filter == activeFilter
-                        FilterChip(
-                            selected = selected,
-                            onClick = { activeFilter = filter },
-                            label = {
-                                Text(
-                                    text = filter.label,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                labelColor = MutedParchment,
-                                selectedContainerColor = GoldContainer,
-                                selectedLabelColor = WarmGoldBright
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = MaterialTheme.colorScheme.outline,
-                                selectedBorderColor = ChampagneGold.copy(alpha = 0.6f)
-                            ),
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier.testTag("shelf_filter_${filter.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-
-            when (booksState) {
-                is DataUiState.Loading -> {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp),
-                            contentAlignment = Alignment.Center
+                        IconButton(
+                            onClick = onScanFolderClick,
+                            enabled = !scanStatus.isScanning,
+                            modifier = Modifier.testTag("home_scan_icon")
                         ) {
-                            CircularProgressIndicator(color = ChampagneGold, strokeWidth = 2.dp)
-                        }
-                    }
-                }
-                is DataUiState.Error -> {
-                    item {
-                        NoctisEmptyStateCard(
-                            icon = Icons.Rounded.MenuBook,
-                            title = "Sinkronisasi Terganggu",
-                            description = booksState.message,
-                            actionLabel = "Coba Lagi",
-                            onAction = onManualSync,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
-                        )
-                    }
-                }
-                is DataUiState.Success -> {
-                    if (filteredBooks.isEmpty()) {
-                        item {
-                            NoctisEmptyStateCard(
-                                icon = Icons.Rounded.CreateNewFolder,
-                                title = stringResource(R.string.empty_library_title),
-                                description = stringResource(R.string.empty_library_desc),
-                                actionLabel = "Pindai Folder",
-                                onAction = onScanFolderClick,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
-                            )
-                        }
-                    } else {
-                        // Primary Walnut Bookshelf (All filtered volumes)
-                        item {
-                            Interactive3DBookshelfRow(
-                                shelfTitle = "Rak Utama",
-                                subtitle = "${filteredBooks.size} volume tersusun",
-                                books = filteredBooks,
-                                onBookClick = { selectedBook = it }
-                            )
-                        }
-
-                        // Categorized shelves
-                        if (byCategory.size > 1) {
-                            byCategory.entries.forEach { (category, books) ->
-                                item(key = "shelf_$category") {
-                                    Interactive3DBookshelfRow(
-                                        shelfTitle = category,
-                                        subtitle = "${books.size} buku",
-                                        books = books,
-                                        onBookClick = { selectedBook = it }
-                                    )
-                                }
-                            }
-                        }
-
-                        // Subtle quick stats strip
-                        item {
-                            val totalFinished = allBooks.count { it.parsedStatus == ReadingStatus.FINISHED }
-                            val totalFav = allBooks.count { it.favorite }
-                            Surface(
-                                onClick = onOpenStats,
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                shape = RoundedCornerShape(18.dp),
-                                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 14.dp)
-                                    .testTag("shelf_stats_banner")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(16.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    QuickShelfStat("Total Buku", "${allBooks.size}")
-                                    QuickShelfStat("Selesai", "$totalFinished")
-                                    QuickShelfStat("Favorit", "$totalFav")
-                                    Surface(
-                                        color = GoldContainer,
-                                        shape = RoundedCornerShape(50)
-                                    ) {
-                                        Text(
-                                            text = "Grafik →",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = WarmGoldBright,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                        )
-                                    }
-                                }
+                            if (scanStatus.isScanning) {
+                                CircularProgressIndicator(
+                                    color = ChampagneGold,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = "Pindai folder",
+                                    tint = ChampagneGold
+                                )
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Book Detail Luxury Bottom Sheet
-        val currentSelection = selectedBook
-        if (currentSelection != null) {
-            val freshBook = allBooks.firstOrNull { it.id == currentSelection.id } ?: currentSelection
-            ModalBottomSheet(
-                onDismissRequest = { selectedBook = null },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = Color(0xFF141720),
-                contentColor = WarmIvory,
-                dragHandle = {
-                    Box(
-                        modifier = Modifier
-                            .padding(vertical = 12.dp)
-                            .width(42.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(ChampagneGold.copy(alpha = 0.45f))
+            // Subtle scanning banner only when active
+            item(key = "scan_banner", contentType = "scan_banner") {
+                AnimatedVisibility(
+                    visible = scanStatus.isScanning,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Surface(
+                        color = GoldContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.6.dp, ChampagneGold.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = ChampagneGold,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = scanStatus.message.ifBlank { "Memindai folder buku…" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = WarmGoldBright,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Polished editorial Continue Reading hero card
+            if (continueBook != null && query.isBlank() && activeFilter == HomeFilter.ALL) {
+                item(key = "continue_${continueBook.id}", contentType = "continue") {
+                    ContinueReadingHeroCard(
+                        book = continueBook,
+                        coverVersion = coverVersion,
+                        onOpen = { onOpenBook(continueBook, false) }
                     )
                 }
-            ) {
-                BookDetailSheetContent(
-                    book = freshBook,
-                    onRead = {
-                        selectedBook = null
-                        onOpenBook(freshBook, false)
+            }
+
+            // Crisp flat search bar
+            item(key = "search", contentType = "search") {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = {
+                        Text(
+                            text = "Cari judul atau nama berkas…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = SubtleTaupe
+                        )
                     },
-                    onListenTts = {
-                        selectedBook = null
-                        onOpenBook(freshBook, true)
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = ChampagneGold.copy(alpha = 0.85f),
+                            modifier = Modifier.size(19.dp)
+                        )
                     },
-                    onToggleFavorite = { onToggleFavorite(freshBook) },
-                    onToggleFinished = {
-                        val next = if (freshBook.parsedStatus == ReadingStatus.FINISHED) {
-                            ReadingStatus.READING
-                        } else {
-                            ReadingStatus.FINISHED
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Hapus pencarian",
+                                    tint = MutedParchment
+                                )
+                            }
                         }
-                        onMarkStatus(freshBook, next)
                     },
-                    onDelete = {
-                        selectedBook = null
-                        pendingDeleteBook = freshBook
-                    }
+                    singleLine = true,
+                    shape = FlatCardShape,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ChampagneGold.copy(alpha = 0.6f),
+                        unfocusedBorderColor = HairlineBorder,
+                        focusedContainerColor = SlateSurface,
+                        unfocusedContainerColor = SlateSurface,
+                        focusedTextColor = WarmIvory,
+                        unfocusedTextColor = WarmIvory,
+                        cursorColor = ChampagneGold
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_search_input")
                 )
             }
+
+            // Non-scrolling single-pass filter pill row (zero nested LazyRow overhead)
+            item(key = "filters", contentType = "filters") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HomeFilter.entries.forEach { filter ->
+                        val selected = activeFilter == filter
+                        Surface(
+                            onClick = { activeFilter = filter },
+                            color = if (selected) GoldContainer else SlateSurface,
+                            shape = FilterPillShape,
+                            border = BorderStroke(
+                                width = 0.6.dp,
+                                color = if (selected) ChampagneGold.copy(alpha = 0.55f) else HairlineBorder
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("home_filter_${filter.name.lowercase()}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            ) {
+                                Text(
+                                    text = filter.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    color = if (selected) WarmGoldBright else MutedParchment,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (filteredBooks.isEmpty()) {
+                item(key = "empty_filter", contentType = "empty") {
+                    Surface(
+                        color = SlateSurface.copy(alpha = 0.65f),
+                        shape = FlatCardShape,
+                        border = BorderStroke(0.6.dp, HairlineBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(vertical = 32.dp, horizontal = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Tidak ada buku yang cocok",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = WarmIvory
+                            )
+                            Text(
+                                text = "Coba ubah filter atau kata kunci pencarian.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SubtleTaupe
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(
+                    items = filteredBooks,
+                    key = { it.id.ifBlank { it.fileName.ifBlank { it.title } } },
+                    contentType = { "flat_book_row" }
+                ) { book ->
+                    FlatBookRow(
+                        book = book,
+                        coverVersion = coverVersion,
+                        onOpen = { onOpenBook(book, false) },
+                        onToggleFavorite = { onToggleFavorite(book) },
+                        onDelete = { pendingDeleteBook = book }
+                    )
+                }
+            }
+
+            item(key = "bottom_spacer") { Spacer(Modifier.height(84.dp)) }
         }
 
         pendingDeleteBook?.let { bookToDelete ->
             NoctisConfirmDialog(
-                title = "Hapus Buku?",
-                message = "\"${bookToDelete.title}\" akan dihapus dari rak dan daftar cloud Anda. File asli di penyimpanan perangkat tidak akan dihapus.",
+                title = "Hapus dari Daftar?",
+                message = "\"${bookToDelete.title}\" akan dihapus dari daftar baca. File asli di perangkat Anda tetap aman.",
                 confirmLabel = "Hapus",
                 onConfirm = {
                     pendingDeleteBook = null
@@ -423,391 +525,213 @@ fun ShelfScreen(
 @Composable
 private fun ContinueReadingHeroCard(
     book: BookRecord,
-    onOpen: () -> Unit,
-    onListenTts: () -> Unit,
-    modifier: Modifier = Modifier
+    coverVersion: Int,
+    onOpen: () -> Unit
 ) {
-    val progressFloat = (book.progressPercent / 100.0).toFloat().coerceIn(0f, 1f)
+    val pct = remember(book.progressPercent) { book.progressPercent.roundToInt().coerceIn(0, 100) }
+    val subtitle = remember(book.chapterTitle, pct) {
+        buildString {
+            if (book.chapterTitle.isNotBlank()) {
+                append(book.chapterTitle)
+                append(" · ")
+            }
+            append("$pct%")
+        }
+    }
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(26.dp),
-        border = BorderStroke(
-            0.85.dp,
-            Brush.linearGradient(
-                listOf(ChampagneGold.copy(alpha = 0.48f), Color.Transparent, Color.White.copy(alpha = 0.08f))
-            )
-        ),
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = onOpen)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(GoldContainer.copy(alpha = 0.55f), Color.Transparent),
-                        radius = 650f
-                    )
-                )
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                HardcoverBook3D(
-                    book = book,
-                    width = 92.dp,
-                    height = 136.dp,
-                    tiltYDegrees = -14f,
-                    onClick = onOpen
-                )
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.continue_reading).uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ChampagneGold,
-                            letterSpacing = 1.2.sp
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = book.title,
-                        fontFamily = PlayfairDisplayFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 20.sp,
-                        lineHeight = 24.sp,
-                        color = WarmIvory,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = book.author,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedParchment,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (book.lastDevice.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PhoneAndroid,
-                                contentDescription = null,
-                                tint = EmeraldAccent,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "Progres disinkron · ${book.lastDevice}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SubtleTaupe,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${book.progressPercent.roundToInt()}% selesai",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = WarmGoldBright
-                        )
-                        Text(
-                            text = "Bagian ${book.currentPage.coerceAtLeast(1)}/${book.totalPages}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MutedParchment
-                        )
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color.White.copy(alpha = 0.12f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(progressFloat.coerceAtLeast(0.02f))
-                                .fillMaxHeight()
-                                .background(Brush.horizontalGradient(listOf(AntiqueBronze, WarmGoldBright)))
-                        )
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = onOpen,
-                            shape = RoundedCornerShape(50),
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text("Baca", style = MaterialTheme.typography.labelLarge)
-                        }
-                        OutlinedButton(
-                            onClick = onListenTts,
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.45f)),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = "Dengarkan TTS",
-                                tint = ChampagneGold,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "TTS",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = WarmGoldBright
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Interactive3DBookshelfRow(
-    shelfTitle: String,
-    subtitle: String,
-    books: List<BookRecord>,
-    onBookClick: (BookRecord) -> Unit
-) {
-    val listState = rememberLazyListState()
-
-    Column(
+        onClick = onOpen,
+        color = CardSurfaceElevated,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.34f)),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 18.dp)
+            .testTag("continue_reading_card")
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                text = shelfTitle,
-                fontFamily = PlayfairDisplayFontFamily,
-                fontWeight = FontWeight.Medium,
-                fontSize = 20.sp,
-                color = WarmIvory
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = SubtleTaupe
-            )
-        }
-        Spacer(Modifier.height(14.dp))
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color.Transparent,
-                        0.68f to WalnutDark.copy(alpha = 0.28f),
-                        1.0f to WalnutDark.copy(alpha = 0.65f)
-                    )
-                )
-        ) {
-            LazyRow(
-                state = listState,
-                contentPadding = PaddingValues(horizontal = 22.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 0.dp)
-            ) {
-                itemsIndexed(
-                    items = books,
-                    key = { idx, item -> item.id.ifBlank { "${item.title}_$idx" } },
-                    contentType = { _, _ -> "shelf_book" }
-                ) { index, book ->
-                    // Zero per-frame 3D matrix projection keeps horizontal shelf scrolling locked smoothly on Mali-G57 GPUs.
-                    HardcoverBook3D(
-                        book = book,
-                        width = 114.dp,
-                        height = 166.dp,
-                        tiltYDegrees = 0f,
-                        onClick = { onBookClick(book) },
-                        modifier = Modifier.testTag("shelf_book_${index}")
-                    )
-                }
-            }
-        }
-        WalnutShelfLedge()
-    }
-}
-
-@Composable
-private fun QuickShelfStat(label: String, value: String) {
-    Column {
-        Text(
-            text = value,
-            fontFamily = PlayfairDisplayFontFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 20.sp,
-            color = WarmGoldBright
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MutedParchment
-        )
-    }
-}
-
-@Composable
-private fun BookDetailSheetContent(
-    book: BookRecord,
-    onRead: () -> Unit,
-    onListenTts: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    onToggleFinished: () -> Unit,
-    onDelete: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 22.dp)
-            .padding(bottom = 28.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            HardcoverBook3D(
+            FlatBookCover(
                 book = book,
-                width = 96.dp,
-                height = 140.dp,
-                tiltYDegrees = -12f,
-                onClick = onRead
+                width = 48.dp,
+                height = 68.dp,
+                coverVersion = coverVersion
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "${book.displayFormatBadge.uppercase()} · ${book.category}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ChampagneGold,
-                    letterSpacing = 1.sp
+                    text = "LANJUTKAN MEMBACA",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 9.5.sp,
+                        letterSpacing = 1.1.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = ChampagneGold
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(3.dp))
                 Text(
                     text = book.title,
                     fontFamily = PlayfairDisplayFontFamily,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 22.sp,
-                    lineHeight = 26.sp,
-                    color = WarmIvory
+                    fontSize = 15.5.sp,
+                    color = WarmIvory,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = book.author,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MutedParchment
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedParchment,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "Progres: ${book.progressPercent.roundToInt()}% · Bagian ${book.currentPage.coerceAtLeast(1)} dari ${book.totalPages}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = WarmGoldBright
-                )
-                if (book.lastDevice.isNotBlank()) {
-                    Text(
-                        text = "Terakhir dibuka di ${book.lastDevice}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SubtleTaupe
-                    )
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.09f))
+                ) {
+                    if (pct > 0) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth((pct / 100f).coerceIn(0.03f, 1f))
+                                .fillMaxHeight()
+                                .background(ChampagneGold)
+                        )
+                    }
                 }
             }
-        }
-
-        Spacer(Modifier.height(22.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onRead,
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ChampagneGold,
-                    contentColor = ObsidianBlack
-                ),
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .weight(1f)
-                    .height(50.dp)
-                    .testTag("sheet_read_button")
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(ChampagneGold)
             ) {
-                Icon(Icons.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Buka Buku", style = MaterialTheme.typography.titleSmall, color = ObsidianBlack)
-            }
-            OutlinedButton(
-                onClick = onListenTts,
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(0.9.dp, ChampagneGold.copy(alpha = 0.55f)),
-                modifier = Modifier
-                    .height(50.dp)
-                    .testTag("sheet_tts_button")
-            ) {
-                Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("TTS", color = WarmGoldBright)
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            IconButton(onClick = onToggleFavorite) {
                 Icon(
-                    imageVector = if (book.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    contentDescription = "Favorit",
-                    tint = if (book.favorite) ChampagneGold else MutedParchment
-                )
-            }
-            IconButton(onClick = onToggleFinished) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Tandai Selesai",
-                    tint = if (book.parsedStatus == ReadingStatus.FINISHED) EmeraldAccent else MutedParchment
-                )
-            }
-            IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Hapus Buku",
-                    tint = CrimsonError
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Lanjutkan membaca",
+                    tint = ObsidianBlack,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
     }
 }
+
+@Composable
+private fun FlatBookRow(
+    book: BookRecord,
+    coverVersion: Int,
+    onOpen: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val sizeLabel = remember(book.fileSizeBytes) {
+        when {
+            book.fileSizeBytes >= 1024L * 1024L ->
+                String.format(java.util.Locale.US, "%.1f MB", book.fileSizeBytes / (1024f * 1024f))
+            book.fileSizeBytes >= 1024L -> "${book.fileSizeBytes / 1024L} KB"
+            else -> ""
+        }
+    }
+    val metaText = remember(book.displayFormatBadge, sizeLabel, book.chapterTitle) {
+        buildString {
+            append(book.displayFormatBadge)
+            if (sizeLabel.isNotEmpty()) append(" · $sizeLabel")
+            if (book.chapterTitle.isNotBlank()) append(" · ${book.chapterTitle}")
+        }
+    }
+    val pct = remember(book.progressPercent) { book.progressPercent.roundToInt().coerceIn(0, 100) }
+
+    Surface(
+        onClick = onOpen,
+        color = SlateSurface,
+        shape = FlatCardShape,
+        border = BorderStroke(0.6.dp, HairlineBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            FlatBookCover(
+                book = book,
+                width = 48.dp,
+                height = 68.dp,
+                coverVersion = coverVersion
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = book.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = WarmIvory,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = metaText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SubtleTaupe,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                    ) {
+                        if (pct > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth((pct / 100f).coerceIn(0.03f, 1f))
+                                    .fillMaxHeight()
+                                    .background(ChampagneGold.copy(alpha = 0.9f))
+                            )
+                        }
+                    }
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = if (pct > 0) ChampagneGold else SubtleTaupe
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onToggleFavorite) {
+                    Icon(
+                        imageVector = if (book.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        contentDescription = if (book.favorite) "Hapus favorit" else "Favoritkan",
+                        tint = if (book.favorite) ChampagneGold else SubtleTaupe,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Hapus buku",
+                        tint = SubtleTaupe.copy(alpha = 0.85f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+

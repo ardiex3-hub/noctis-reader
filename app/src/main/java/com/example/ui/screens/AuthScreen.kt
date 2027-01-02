@@ -166,10 +166,10 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                         contentAlignment = Alignment.Center
                     ) {
                         Image(
-                            painter = painterResource(R.drawable.ic_noctis_emblem),
+                            painter = painterResource(R.drawable.ic_noctis_mark),
                             contentDescription = "Logo Noctis",
-                            modifier = Modifier.size(76.dp).clip(RoundedCornerShape(18.dp)),
-                            contentScale = ContentScale.Crop
+                            modifier = Modifier.size(72.dp),
+                            contentScale = ContentScale.Fit
                         )
                     }
                     Spacer(Modifier.height(22.dp))

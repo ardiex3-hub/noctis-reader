@@ -50,6 +50,20 @@ data class DiscoveredLocalBook(
     val sizeBytes: Long
 )
 
+data class EpubSearchHit(
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val paragraphIndex: Int,
+    val snippet: String,
+    val matchStart: Int,
+    val matchEnd: Int
+)
+
+data class EpubSearchResult(
+    val totalCount: Int,
+    val hits: List<EpubSearchHit>
+)
+
 object BookEngine {
 
     private const val TAG = "BookEngine"
@@ -87,7 +101,8 @@ object BookEngine {
 
     private val missingCoverSet = ConcurrentHashMap.newKeySet<String>()
     private val coverPathCache = ConcurrentHashMap<String, File>()
-    private val coverSemaphore = Semaphore(2)
+    private val hashKeyMemo = ConcurrentHashMap<String, String>()
+    private val coverSemaphore = Semaphore(1)
     @Volatile
     private var isOpeningBook: Boolean = false
 
@@ -97,6 +112,16 @@ object BookEngine {
     private var activePdfKey: String? = null
     private var activePdfPfd: ParcelFileDescriptor? = null
     private var activePdfRenderer: PdfRenderer? = null
+
+    // Single mutex-guarded lazy EPUB ZipFile session (only active chapter + 2 neighbors kept in RAM)
+    private val epubMutex = Mutex()
+    private var activeEpubKey: String? = null
+    private var activeEpubZip: ZipFile? = null
+    private var activeEpubTitle: String = ""
+    private var activeEpubAuthor: String = ""
+    private var activeEpubEntries: Map<String, ZipEntry> = emptyMap()
+    private var activeEpubRefs: List<EpubChapterRef> = emptyList()
+    private val epubChapterCache = LruCache<Int, BookChapter>(3)
 
     private fun createPdfBitmapCache(maxKb: Int): LruCache<String, Bitmap> {
         return object : LruCache<String, Bitmap>(maxKb) {
@@ -134,10 +159,13 @@ object BookEngine {
             ) {
                 pdfBitmapCache.evictAll()
                 parsedContentCache.evictAll()
+                epubChapterCache.evictAll()
             } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
                 pdfBitmapCache.trimToSize(pdfBitmapCache.maxSize() / 3)
+                epubChapterCache.trimToSize(1)
             } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
                 pdfBitmapCache.trimToSize(pdfBitmapCache.maxSize() / 2)
+                epubChapterCache.trimToSize(2)
             }
         } catch (_: Exception) {
         }
@@ -174,8 +202,12 @@ object BookEngine {
         pdfMutex.withLock {
             closeRendererLocked()
         }
+        epubMutex.withLock {
+            closeEpubSessionLocked()
+        }
         pdfBitmapCache.evictAll()
         parsedContentCache.evictAll()
+        epubChapterCache.evictAll()
         var freedBytes = 0L
         synchronized(fileCacheLock) {
             listOf(EPUB_CACHE_DIR, PDF_CACHE_DIR).forEach { dirName ->
@@ -240,8 +272,12 @@ object BookEngine {
     }
 
     private fun stableCacheKey(raw: String): String {
+        hashKeyMemo[raw]?.let { return it }
         val md = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
-        return md.joinToString("") { "%02x".format(it) }.take(20)
+        val key = md.joinToString("") { "%02x".format(it) }.take(20)
+        if (hashKeyMemo.size > 1000) hashKeyMemo.clear()
+        hashKeyMemo[raw] = key
+        return key
     }
 
     private fun pdfCacheFile(context: Context, uri: Uri): File {
@@ -490,6 +526,8 @@ object BookEngine {
             trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
             return null
         }
+        // Never copy large PDFs (>15MB) into cache solely for a tiny 48dp thumbnail
+        if (expectedSize > 15L * 1024L * 1024L || isOpeningBook) return null
         return try {
             val cachedPdf = ensureUriCached(context, uri, pdfCacheFile(context, uri), expectedSize) ?: return null
             ParcelFileDescriptor.open(cachedPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -523,9 +561,10 @@ object BookEngine {
      */
     private fun extractEpubCoverFast(context: Context, uri: Uri, expectedSize: Long, target: File): File? {
         return try {
-            // Skip caching gigantic (>60MB) files solely for cover thumbnails
-            if (expectedSize > 60L * 1024L * 1024L) return null
+            // Skip copying large (>15MB) EPUBs solely for 48dp shelf thumbnails to avoid eMMC stalls
+            if (expectedSize > 15L * 1024L * 1024L || isOpeningBook) return null
             val cached = ensureUriCached(context, uri, epubCacheFile(context, uri), expectedSize) ?: return null
+            if (isOpeningBook) return null
             ZipFile(cached).use { zip ->
                 val entriesMap = HashMap<String, ZipEntry>(128)
                 val en = zip.entries()
@@ -635,7 +674,9 @@ object BookEngine {
         withContext(Dispatchers.IO) {
             ensureMemoryBudgetConfigured(context)
             val cacheKey = "${book.localUri}_${book.fileSizeBytes}_${book.fileName}"
-            if (book.localUri.isNotBlank()) {
+            val extLower = book.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val isLikelyEpub = !book.isPdfFile && (extLower == "epub" || (extLower !in SUPPORTED_TEXT_EXTS && book.parsedFormat == BookFormat.EPUB))
+            if (!isLikelyEpub && book.localUri.isNotBlank()) {
                 parsedContentCache.get(cacheKey)?.let { return@withContext it }
             }
 
@@ -681,8 +722,8 @@ object BookEngine {
                 isOpeningBook = false
             }
 
-            Log.d(TAG, "Loaded '${book.title}' (${if (result.isPdf) "PDF" else ext}) in ${System.currentTimeMillis() - startMs}ms, err=${result.isError}")
-            if (!result.isError) {
+            Log.d(TAG, "Loaded '${book.title}' (${if (result.isPdf) "PDF" else ext}) lazy=${result.isLazyEpub} ch=${result.epubChapters.size} in ${System.currentTimeMillis() - startMs}ms, err=${result.isError}")
+            if (!result.isError && !result.isLazyEpub) {
                 parsedContentCache.put(cacheKey, result)
             }
             result
@@ -950,118 +991,317 @@ object BookEngine {
         }
     }
 
-    private suspend fun parseEpubWithZipFile(file: File, book: BookRecord): ParsedBookContent? {
-        return try {
-            ZipFile(file).use { zip ->
-                val entriesByNormPath = HashMap<String, ZipEntry>(128)
-                var fallbackOpfKey: String? = null
-                val en = zip.entries()
-                while (en.hasMoreElements()) {
-                    coroutineContext.ensureActive()
-                    val entry = en.nextElement()
-                    if (entry.isDirectory) continue
-                    val name = entry.name.replace('\\', '/').trimStart('/')
-                    if (name.contains("../")) continue
-                    val lower = name.lowercase(Locale.ROOT)
-                    if (lower.endsWith(".xml") || lower.endsWith(".opf") ||
-                        lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
-                    ) {
-                        val normKey = normalizePath(name).lowercase(Locale.ROOT)
-                        entriesByNormPath[normKey] = entry
-                        if (fallbackOpfKey == null && normKey.endsWith(".opf")) {
-                            fallbackOpfKey = normKey
+    private fun closeEpubSessionLocked() {
+        try { activeEpubZip?.close() } catch (_: Exception) {}
+        activeEpubZip = null
+        activeEpubKey = null
+        activeEpubTitle = ""
+        activeEpubAuthor = ""
+        activeEpubEntries = emptyMap()
+        activeEpubRefs = emptyList()
+        epubChapterCache.evictAll()
+    }
+
+    suspend fun releaseEpubSession() = withContext(Dispatchers.IO) {
+        epubMutex.withLock {
+            closeEpubSessionLocked()
+        }
+    }
+
+    /**
+     * Loads a single EPUB chapter on demand from the active ZipFile session.
+     * Keeps at most 3 parsed chapters in RAM regardless of whether the novel has 5 or 5,000 chapters.
+     */
+    suspend fun loadEpubChapter(chapterIndex: Int): BookChapter? = withContext(Dispatchers.IO) {
+        epubMutex.withLock {
+            loadEpubChapterLocked(chapterIndex)
+        }
+    }
+
+    private fun loadEpubChapterLocked(chapterIndex: Int): BookChapter? {
+        val refs = activeEpubRefs
+        if (refs.isEmpty()) return null
+        val safeIdx = chapterIndex.coerceIn(0, refs.lastIndex)
+        epubChapterCache.get(safeIdx)?.let { return it }
+        val zip = activeEpubZip ?: return null
+        val ref = refs[safeIdx]
+        val entry = activeEpubEntries[ref.entryName] ?: return null
+        val htmlBytes = readZipEntryBounded(zip, entry, MAX_SINGLE_CHAPTER_BYTES) ?: return null
+        val parsed = extractChapterFromHtml(safeIdx, htmlBytes)
+        val finalTitle = when {
+            ref.title.isNotBlank() && !ref.title.startsWith("Bab ") -> ref.title
+            parsed.title.isNotBlank() && !parsed.title.startsWith("Bagian ") -> parsed.title
+            else -> ref.title.ifBlank { "Bab ${safeIdx + 1}" }
+        }
+        val chapter = parsed.copy(index = safeIdx, title = finalTitle)
+        epubChapterCache.put(safeIdx, chapter)
+        return chapter
+    }
+
+    /**
+     * Streams chapter-by-chapter directly from the active ZipFile without keeping all chapters in RAM.
+     */
+    suspend fun searchActiveEpub(
+        query: String,
+        maxResults: Int = 80,
+        onCheckActive: () -> Unit = {}
+    ): EpubSearchResult = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return@withContext EpubSearchResult(0, emptyList())
+        epubMutex.withLock {
+            val zip = activeEpubZip ?: return@withLock EpubSearchResult(0, emptyList())
+            val refs = activeEpubRefs
+            val entries = activeEpubEntries
+            val hits = ArrayList<EpubSearchHit>(minOf(maxResults, 32))
+            var total = 0
+            val qLen = trimmed.length
+            for (ref in refs) {
+                onCheckActive()
+                val chapter = epubChapterCache.get(ref.index) ?: run {
+                    val entry = entries[ref.entryName] ?: continue
+                    val bytes = readZipEntryBounded(zip, entry, MAX_SINGLE_CHAPTER_BYTES) ?: continue
+                    extractChapterFromHtml(ref.index, bytes)
+                }
+                val chTitle = ref.title.ifBlank { chapter.title }
+                for ((pIdx, text) in chapter.paragraphs.withIndex()) {
+                    if (text.length < qLen) continue
+                    var from = 0
+                    while (true) {
+                        val found = text.indexOf(trimmed, from, ignoreCase = true)
+                        if (found < 0) break
+                        total++
+                        if (hits.size < maxResults) {
+                            val rawStart = (found - 56).coerceAtLeast(0)
+                            val rawEnd = (found + qLen + 56).coerceAtMost(text.length)
+                            val prefix = if (rawStart > 0) "…" else ""
+                            val suffix = if (rawEnd < text.length) "…" else ""
+                            val body = text.substring(rawStart, rawEnd).replace('\n', ' ')
+                            val mStart = prefix.length + (found - rawStart)
+                            val mEnd = (mStart + qLen).coerceAtMost(prefix.length + body.length)
+                            hits.add(
+                                EpubSearchHit(
+                                    chapterIndex = ref.index,
+                                    chapterTitle = chTitle,
+                                    paragraphIndex = pIdx,
+                                    snippet = prefix + body + suffix,
+                                    matchStart = mStart,
+                                    matchEnd = mEnd
+                                )
+                            )
                         }
+                        from = found + qLen
                     }
                 }
+            }
+            EpubSearchResult(totalCount = total, hits = hits)
+        }
+    }
 
-                if (entriesByNormPath.isEmpty()) {
-                    return ParsedBookContent(
-                        title = book.title,
-                        author = book.author,
-                        chapters = emptyList(),
-                        isError = true,
-                        errorMessage = "Berkas ePub tidak berisi bab HTML/XML yang valid."
-                    )
-                }
-
-                val containerEntry = entriesByNormPath["meta-inf/container.xml"]
-                val opfPath = containerEntry?.let { entry ->
-                    readZipEntryBounded(zip, entry, 128 * 1024)?.let { extractOpfPath(it) }
-                } ?: fallbackOpfKey
-
-                var parsedTitle = book.title
-                var parsedAuthor = book.author
-                val chapters = mutableListOf<BookChapter>()
-
-                if (opfPath != null) {
-                    val decodedOpfPath = try { Uri.decode(opfPath) } catch (_: Exception) { opfPath }
-                    val opfNorm = normalizePath(decodedOpfPath).lowercase(Locale.ROOT)
-                    val opfEntry = entriesByNormPath[opfNorm]
-                        ?: entriesByNormPath[normalizePath(opfPath).lowercase(Locale.ROOT)]
-                    val opfDir = decodedOpfPath.substringBeforeLast('/', "")
-                    val opfBytes = opfEntry?.let { readZipEntryBounded(zip, it, 1024 * 1024) }
-                    if (opfBytes != null) {
-                        val opfData = parseOpf(opfBytes)
-                        if (opfData.title.isNotBlank()) parsedTitle = opfData.title
-                        if (opfData.author.isNotBlank()) parsedAuthor = opfData.author
-
-                        for ((idx, rawHref) in opfData.spineHrefs.withIndex()) {
-                            coroutineContext.ensureActive()
-                            val rawNoHash = rawHref.substringBefore('#')
-                            val cleanHref = try { Uri.decode(rawNoHash) } catch (_: Exception) { rawNoHash }
-                            val resolved = if (opfDir.isEmpty()) cleanHref else "$opfDir/$cleanHref"
-                            val key = normalizePath(resolved).lowercase(Locale.ROOT)
-                            val fallbackKey = normalizePath(if (opfDir.isEmpty()) rawNoHash else "$opfDir/$rawNoHash").lowercase(Locale.ROOT)
-                            val entry = entriesByNormPath[key] ?: entriesByNormPath[fallbackKey] ?: continue
-                            val htmlBytes = readZipEntryBounded(zip, entry, MAX_SINGLE_CHAPTER_BYTES) ?: continue
-                            // Parse & immediately discard raw ByteArray for tiny RAM footprint
-                            val chapter = extractChapterFromHtml(idx, htmlBytes)
-                            if (chapter.paragraphs.isNotEmpty()) {
-                                chapters.add(chapter.copy(index = chapters.size))
+    private suspend fun parseEpubWithZipFile(file: File, book: BookRecord): ParsedBookContent? {
+        return try {
+            val sessionKey = "${file.absolutePath}_${file.length()}_${file.lastModified()}"
+            epubMutex.withLock {
+                if (activeEpubKey != sessionKey || activeEpubZip == null) {
+                    closeEpubSessionLocked()
+                    val zip = ZipFile(file)
+                    val entriesByNormPath = HashMap<String, ZipEntry>(256)
+                    var fallbackOpfKey: String? = null
+                    var ncxKey: String? = null
+                    val en = zip.entries()
+                    while (en.hasMoreElements()) {
+                        coroutineContext.ensureActive()
+                        val entry = en.nextElement()
+                        if (entry.isDirectory) continue
+                        val name = entry.name.replace('\\', '/').trimStart('/')
+                        if (name.contains("../")) continue
+                        val lower = name.lowercase(Locale.ROOT)
+                        if (lower.endsWith(".xml") || lower.endsWith(".opf") || lower.endsWith(".ncx") ||
+                            lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
+                        ) {
+                            val normKey = normalizePath(name).lowercase(Locale.ROOT)
+                            entriesByNormPath[normKey] = entry
+                            if (fallbackOpfKey == null && normKey.endsWith(".opf")) {
+                                fallbackOpfKey = normKey
+                            }
+                            if (ncxKey == null && normKey.endsWith(".ncx")) {
+                                ncxKey = normKey
                             }
                         }
                     }
+
+                    if (entriesByNormPath.isEmpty()) {
+                        zip.close()
+                        return@withLock ParsedBookContent(
+                            title = book.title,
+                            author = book.author,
+                            chapters = emptyList(),
+                            isError = true,
+                            errorMessage = "Berkas ePub tidak berisi bab HTML/XML yang valid."
+                        )
+                    }
+
+                    val containerEntry = entriesByNormPath["meta-inf/container.xml"]
+                    val opfPath = containerEntry?.let { entry ->
+                        readZipEntryBounded(zip, entry, 128 * 1024)?.let { extractOpfPath(it) }
+                    } ?: fallbackOpfKey
+
+                    var parsedTitle = book.title
+                    var parsedAuthor = book.author
+                    val refs = ArrayList<EpubChapterRef>(64)
+
+                    // Optional lightweight NCX title map (never decompresses chapter HTMLs!)
+                    val ncxTitles = ncxKey?.let { key ->
+                        entriesByNormPath[key]?.let { entry ->
+                            readZipEntryBounded(zip, entry, 512 * 1024)?.let { parseNcxTitles(it) }
+                        }
+                    }.orEmpty()
+
+                    if (opfPath != null) {
+                        val decodedOpfPath = try { Uri.decode(opfPath) } catch (_: Exception) { opfPath }
+                        val opfNorm = normalizePath(decodedOpfPath).lowercase(Locale.ROOT)
+                        val opfEntry = entriesByNormPath[opfNorm]
+                            ?: entriesByNormPath[normalizePath(opfPath).lowercase(Locale.ROOT)]
+                        val opfDir = decodedOpfPath.substringBeforeLast('/', "")
+                        val opfBytes = opfEntry?.let { readZipEntryBounded(zip, it, 1024 * 1024) }
+                        if (opfBytes != null) {
+                            val opfData = parseOpf(opfBytes)
+                            if (opfData.title.isNotBlank()) parsedTitle = opfData.title
+                            if (opfData.author.isNotBlank()) parsedAuthor = opfData.author
+
+                            for (rawHref in opfData.spineHrefs) {
+                                val rawNoHash = rawHref.substringBefore('#')
+                                val cleanHref = try { Uri.decode(rawNoHash) } catch (_: Exception) { rawNoHash }
+                                val resolved = if (opfDir.isEmpty()) cleanHref else "$opfDir/$cleanHref"
+                                val key = normalizePath(resolved).lowercase(Locale.ROOT)
+                                val fallbackKey = normalizePath(if (opfDir.isEmpty()) rawNoHash else "$opfDir/$rawNoHash").lowercase(Locale.ROOT)
+                                val matchedKey = when {
+                                    entriesByNormPath.containsKey(key) -> key
+                                    entriesByNormPath.containsKey(fallbackKey) -> fallbackKey
+                                    else -> continue
+                                }
+                                val baseName = matchedKey.substringAfterLast('/')
+                                val ncxTitle = ncxTitles[baseName] ?: ncxTitles[matchedKey]
+                                refs.add(
+                                    EpubChapterRef(
+                                        index = refs.size,
+                                        title = ncxTitle ?: "Bab ${refs.size + 1}",
+                                        entryName = matchedKey
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    if (refs.isEmpty()) {
+                        val htmlKeys = entriesByNormPath.keys
+                            .filter { l ->
+                                (l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm")) &&
+                                    !l.contains("nav.xhtml") && !l.contains("toc.xhtml")
+                            }
+                            .sorted()
+                        for (k in htmlKeys) {
+                            val baseName = k.substringAfterLast('/')
+                            val ncxTitle = ncxTitles[baseName] ?: ncxTitles[k]
+                            refs.add(
+                                EpubChapterRef(
+                                    index = refs.size,
+                                    title = ncxTitle ?: "Bab ${refs.size + 1}",
+                                    entryName = k
+                                )
+                            )
+                        }
+                    }
+
+                    if (refs.isEmpty()) {
+                        zip.close()
+                        return@withLock ParsedBookContent(
+                            title = parsedTitle,
+                            author = parsedAuthor,
+                            chapters = emptyList(),
+                            isError = true,
+                            errorMessage = "ePub berhasil dibuka, namun tidak ditemukan bab teks yang dapat dibaca (kemungkinan buku bergambar penuh atau terproteksi DRM)."
+                        )
+                    }
+
+                    activeEpubKey = sessionKey
+                    activeEpubZip = zip
+                    activeEpubTitle = parsedTitle
+                    activeEpubAuthor = parsedAuthor
+                    activeEpubEntries = entriesByNormPath
+                    activeEpubRefs = refs
                 }
 
-                if (chapters.isEmpty()) {
-                    val htmlEntries = entriesByNormPath.entries
-                        .filter { (l, _) ->
-                            (l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm")) &&
-                                !l.contains("nav.xhtml") && !l.contains("toc.xhtml")
-                        }
-                        .sortedBy { it.key }
-                    for ((idx, pair) in htmlEntries.withIndex()) {
-                        coroutineContext.ensureActive()
-                        val htmlBytes = readZipEntryBounded(zip, pair.value, MAX_SINGLE_CHAPTER_BYTES) ?: continue
-                        val ch = extractChapterFromHtml(idx, htmlBytes)
-                        if (ch.paragraphs.isNotEmpty()) {
-                            chapters.add(ch.copy(index = chapters.size))
+                val refs = activeEpubRefs
+                var startIdx = book.currentChapter.coerceIn(0, (refs.size - 1).coerceAtLeast(0))
+                var initialChapter = loadEpubChapterLocked(startIdx)
+                if (initialChapter == null || initialChapter.paragraphs.isEmpty()) {
+                    val limit = minOf(refs.lastIndex, startIdx + 4)
+                    for (probe in (startIdx + 1)..limit) {
+                        val candidate = loadEpubChapterLocked(probe)
+                        if (candidate != null && candidate.paragraphs.isNotEmpty()) {
+                            startIdx = probe
+                            initialChapter = candidate
+                            break
                         }
                     }
                 }
-
-                if (chapters.isEmpty()) {
-                    return ParsedBookContent(
-                        title = parsedTitle,
-                        author = parsedAuthor,
-                        chapters = emptyList(),
-                        isError = true,
-                        errorMessage = "ePub berhasil dibuka, namun tidak ditemukan teks yang dapat dibaca (kemungkinan buku bergambar penuh atau terproteksi DRM)."
-                    )
-                }
-
                 ParsedBookContent(
-                    title = parsedTitle,
-                    author = parsedAuthor.ifBlank { "Penulis Tidak Diketahui" },
-                    chapters = chapters
+                    title = activeEpubTitle.ifBlank { book.title },
+                    author = activeEpubAuthor.ifBlank { book.author.ifBlank { "ePub" } },
+                    chapters = emptyList(),
+                    isLazyEpub = true,
+                    epubChapters = refs,
+                    initialChapterIndex = startIdx,
+                    initialChapter = initialChapter
                 )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "ZipFile EPUB open failed, will try streaming fallback: ${e.message}")
+            Log.w(TAG, "ZipFile lazy EPUB open failed, will try streaming fallback: ${e.message}")
             null
         }
+    }
+
+    private fun parseNcxTitles(ncxBytes: ByteArray): Map<String, String> {
+        val result = HashMap<String, String>(64)
+        try {
+            val parser = xmlFactoryPlain.newPullParser()
+            parser.setInput(ByteArrayInputStream(ncxBytes), "UTF-8")
+            var event = parser.eventType
+            var inNavLabel = false
+            var inText = false
+            var currentLabel = ""
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> when (parser.name.lowercase(Locale.ROOT).substringAfter(':')) {
+                        "navlabel" -> { inNavLabel = true; currentLabel = "" }
+                        "text" -> if (inNavLabel) inText = true
+                        "content" -> {
+                            val src = parser.getAttributeValue(null, "src").orEmpty().substringBefore('#')
+                            if (src.isNotBlank() && currentLabel.isNotBlank()) {
+                                val decoded = try { Uri.decode(src) } catch (_: Exception) { src }
+                                val norm = normalizePath(decoded).lowercase(Locale.ROOT)
+                                val base = norm.substringAfterLast('/')
+                                result.putIfAbsent(norm, currentLabel)
+                                result.putIfAbsent(base, currentLabel)
+                            }
+                        }
+                    }
+                    XmlPullParser.TEXT -> if (inText) {
+                        val txt = parser.text?.trim().orEmpty()
+                        if (txt.isNotEmpty()) currentLabel = (if (currentLabel.isEmpty()) txt else "$currentLabel $txt").take(120)
+                    }
+                    XmlPullParser.END_TAG -> when (parser.name.lowercase(Locale.ROOT).substringAfter(':')) {
+                        "text" -> inText = false
+                        "navlabel" -> inNavLabel = false
+                    }
+                }
+                event = parser.next()
+            }
+        } catch (_: Exception) {
+        }
+        return result
     }
 
     private suspend fun parseEpubStreamingFallback(

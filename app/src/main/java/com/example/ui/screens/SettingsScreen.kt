@@ -84,8 +84,10 @@ import com.example.ui.theme.WarmIvory
 
 @Composable
 fun SettingsScreen(
+    isCloudSignedIn: Boolean,
     userName: String,
     userEmail: String,
+    isSyncing: Boolean,
     activeRefreshRateHz: Int,
     supportedRefreshRatesHz: List<Int>,
     selectedRefreshRateMode: RefreshRateMode,
@@ -98,8 +100,11 @@ fun SettingsScreen(
     onSaveGeminiApiKey: (String) -> Unit,
     onTestGeminiApiKey: (String) -> Unit,
     onUpdatePreferences: ((ReaderPreferences) -> ReaderPreferences) -> Unit,
+    onSignInCloud: () -> Unit,
     onManualSync: () -> Unit,
     onScanFolderClick: () -> Unit,
+    onRescanFolder: (ScannedFolder) -> Unit,
+    onRemoveFolder: (ScannedFolder) -> Unit,
     cacheSizeBytes: Long = 0L,
     onClearCache: () -> Unit = {},
     onSignOut: () -> Unit
@@ -107,6 +112,7 @@ fun SettingsScreen(
     var apiKeyDraft by remember(savedGeminiApiKey) { mutableStateOf(savedGeminiApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var showSignOutConfirm by remember { mutableStateOf(false) }
+    var pendingRemoveFolder by remember { mutableStateOf<ScannedFolder?>(null) }
     val formattedCacheSize = remember(cacheSizeBytes) {
         when {
             cacheSizeBytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", cacheSizeBytes / (1024f * 1024f))
@@ -131,13 +137,13 @@ fun SettingsScreen(
             item {
                 Column {
                     Text(
-                        text = "AKUN & PREFERENSI",
+                        text = "PENGATURAN",
                         style = MaterialTheme.typography.labelSmall,
                         color = ChampagneGold,
                         letterSpacing = 1.6.sp
                     )
                     Text(
-                        text = "Profil & Sinkron",
+                        text = "Profil & Preferensi",
                         fontFamily = PlayfairDisplayFontFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 28.sp,
@@ -146,12 +152,12 @@ fun SettingsScreen(
                 }
             }
 
-            // Account & Cloud Card
+            // Optional Cloud Sync Card (100% local & offline by default)
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     shape = RoundedCornerShape(22.dp),
-                    border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.35f)),
+                    border = BorderStroke(0.75.dp, if (isCloudSignedIn) ChampagneGold.copy(alpha = 0.35f) else MaterialTheme.colorScheme.outline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
@@ -161,51 +167,84 @@ fun SettingsScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(52.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(GoldContainer),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Person, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(26.dp))
+                                Icon(Icons.Rounded.Person, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(24.dp))
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = userName.ifBlank { "Pembaca Noctis" },
+                                    text = if (isCloudSignedIn) userName.ifBlank { "Akun Google" } else "Mode Lokal (Offline)",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = WarmIvory
                                 )
                                 Text(
-                                    text = userEmail.ifBlank { "Akun Google terhubung" },
+                                    text = if (isCloudSignedIn) {
+                                        userEmail.ifBlank { "Terhubung untuk cadangan cloud" }
+                                    } else {
+                                        "Semua buku, progres, dan sorotan tersimpan lokal di perangkat."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MutedParchment
                                 )
-                                Spacer(Modifier.height(4.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(13.dp))
-                                    Text(
-                                        text = "Sinkronisasi Cloud Aktif",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = EmeraldAccent
-                                    )
+                                if (isCloudSignedIn) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(13.dp))
+                                        Text(
+                                            text = "Cadangan Cloud Opsional Siap",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = EmeraldAccent
+                                        )
+                                    }
                                 }
                             }
                         }
                         Spacer(Modifier.height(14.dp))
-                        Button(
-                            onClick = onManualSync,
-                            shape = RoundedCornerShape(50),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GoldContainer,
-                                contentColor = WarmGoldBright
-                            ),
-                            modifier = Modifier.fillMaxWidth().testTag("settings_sync_now_button")
-                        ) {
-                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Sinkronkan Progres Sekarang")
+                        if (isCloudSignedIn) {
+                            Button(
+                                onClick = onManualSync,
+                                enabled = !isSyncing,
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = GoldContainer,
+                                    contentColor = WarmGoldBright
+                                ),
+                                modifier = Modifier.fillMaxWidth().testTag("settings_sync_now_button")
+                            ) {
+                                if (isSyncing) {
+                                    CircularProgressIndicator(
+                                        color = WarmGoldBright,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Menyinkronkan…")
+                                } else {
+                                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Sinkronkan Sekarang (Opsional)")
+                                }
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onSignInCloud,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(0.85.dp, ChampagneGold.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("settings_optional_signin_button")
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Masuk Google untuk Cloud (Opsional)", color = WarmGoldBright)
+                            }
                         }
                     }
                 }
@@ -461,7 +500,7 @@ fun SettingsScreen(
                             color = WarmIvory
                         )
                         Text(
-                            text = "Disinkronkan otomatis ke seluruh perangkat Anda",
+                            text = "Tersimpan lokal di perangkat (ikut dicadangkan jika Cloud aktif)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedParchment
                         )
@@ -563,7 +602,7 @@ fun SettingsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Folder Terpantau", style = MaterialTheme.typography.titleMedium, color = WarmIvory)
                                 Text(
-                                    text = "${folders.size} folder tersimpan untuk pemindaian otomatis",
+                                    text = "${folders.size} folder tersimpan lokal",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MutedParchment
                                 )
@@ -576,6 +615,40 @@ fun SettingsScreen(
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Tambah", color = WarmGoldBright, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        if (folders.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            folders.forEach { folder ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White.copy(alpha = 0.04f))
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = folder.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = WarmIvory,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "${folder.bookCount} buku",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = SubtleTaupe
+                                        )
+                                    }
+                                    IconButton(onClick = { onRescanFolder(folder) }) {
+                                        Icon(Icons.Rounded.Sync, contentDescription = "Pindai ulang folder", tint = ChampagneGold, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(onClick = { pendingRemoveFolder = folder }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Lepas folder", tint = CrimsonError, modifier = Modifier.size(18.dp))
+                                    }
+                                }
                             }
                         }
                     }
@@ -623,20 +696,22 @@ fun SettingsScreen(
                 }
             }
 
-            // Sign Out
-            item {
-                OutlinedButton(
-                    onClick = { showSignOutConfirm = true },
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(0.9.dp, CrimsonError.copy(alpha = 0.55f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("sign_out_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = CrimsonError, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.sign_out_label), color = CrimsonError, style = MaterialTheme.typography.titleSmall)
+            // Sign Out (only shown when optionally signed in to cloud)
+            if (isCloudSignedIn) {
+                item {
+                    OutlinedButton(
+                        onClick = { showSignOutConfirm = true },
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(0.9.dp, CrimsonError.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("sign_out_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = CrimsonError, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Putuskan Akun Cloud", color = CrimsonError, style = MaterialTheme.typography.titleSmall)
+                    }
                 }
             }
 
@@ -645,14 +720,27 @@ fun SettingsScreen(
 
         if (showSignOutConfirm) {
             NoctisConfirmDialog(
-                title = "Keluar dari Akun?",
-                message = "Seluruh progres, anotasi, dan preferensi Anda tetap tersimpan aman di cloud untuk akun $userEmail.",
-                confirmLabel = "Keluar",
+                title = "Putuskan Akun Cloud?",
+                message = "Buku, progres, dan sorotan lokal di perangkat Anda tetap aman dan bisa dibaca offline.",
+                confirmLabel = "Putuskan",
                 onConfirm = {
                     showSignOutConfirm = false
                     onSignOut()
                 },
                 onDismiss = { showSignOutConfirm = false }
+            )
+        }
+
+        pendingRemoveFolder?.let { folder ->
+            NoctisConfirmDialog(
+                title = "Lepas Folder?",
+                message = "Folder \"${folder.displayName}\" dilepas dari daftar pindai. Buku yang sudah terdaftar tetap aman.",
+                confirmLabel = "Lepas",
+                onConfirm = {
+                    pendingRemoveFolder = null
+                    onRemoveFolder(folder)
+                },
+                onDismiss = { pendingRemoveFolder = null }
             )
         }
     }
